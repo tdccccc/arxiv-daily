@@ -1198,6 +1198,148 @@ describe("cutover v3 safety contract", () => {
     expect(await ready.json()).toMatchObject({ phase: "ready", automatic: "ready" });
   });
 
+  it("treats a 3rd observe in sealed after 2 observations as a monotonic no-op without blocking", async () => {
+    const kv = memoryKv();
+    const env = envWith(kv);
+    env.DELIVERY_V2_CUTOVER_TOKEN = TOKEN;
+    expect((await apply(env, "inventory", 240)).status).toBe(200);
+    expect((await apply(env, "provider-fence", 241, ATTESTATION)).status).toBe(200);
+    env._namespace!.now = new Date(env._namespace!.now.getTime() + 60_000);
+    expect((await apply(env, "observe", 242)).status).toBe(200);
+    env._namespace!.now = new Date(env._namespace!.now.getTime() + 60_000);
+    expect((await apply(env, "observe", 243)).status).toBe(200);
+    env._namespace!.now = new Date(env._namespace!.now.getTime() + 60_000);
+    const second = await apply(env, "observe", 244);
+    expect(second.status).toBe(200);
+    expect(await second.json()).toMatchObject({
+      phase: "sealed",
+      revision: 5,
+      markerAudit: { observations: 2, globalVisibilityClaimed: false },
+    });
+
+    env._namespace!.now = new Date(env._namespace!.now.getTime() + 60_000);
+    const third = await apply(env, "observe", 245);
+    const thirdText = await third.text();
+    expect(third.status).toBe(200);
+    const thirdBody = JSON.parse(thirdText) as Record<string, unknown>;
+    expect(thirdBody).toMatchObject({
+      phase: "sealed",
+      revision: 5,
+      automatic: "locked",
+      markerAudit: { observations: 2, globalVisibilityClaimed: false },
+    });
+    expect(thirdBody.blocked).toBeUndefined();
+
+    // Immediate repeated observe also stays a clean no-op without mutating revision.
+    const fourth = await apply(env, "observe", 246);
+    expect(fourth.status).toBe(200);
+    expect(await fourth.json()).toMatchObject({
+      phase: "sealed",
+      revision: 5,
+      markerAudit: { observations: 2 },
+    });
+    expect(await readControl(env)).toMatchObject({
+      phase: "sealed",
+      revision: 5,
+      markerAudit: { observations: 2 },
+    });
+
+    const ready = await apply(env, "seal", 247);
+    expect(ready.status).toBe(200);
+    expect(await ready.json()).toMatchObject({
+      phase: "ready",
+      revision: 6,
+      automatic: "ready",
+    });
+
+    // The monotonic no-op operationId stays permanently bound to its stored response.
+    const replayThird = await apply(env, "observe", 245);
+    expect(replayThird.status).toBe(200);
+    expect(await replayThird.text()).toBe(thirdText);
+    const rebindThird = await apply(env, "seal", 245);
+    expect(rebindThird.status).toBe(409);
+  });
+
+  it("still fails closed on a 3rd observe in sealed when the audit marker is missing or tampered", async () => {
+    const kv = memoryKv();
+    const env = envWith(kv);
+    env.DELIVERY_V2_CUTOVER_TOKEN = TOKEN;
+    expect((await apply(env, "inventory", 250)).status).toBe(200);
+    expect((await apply(env, "provider-fence", 251, ATTESTATION)).status).toBe(200);
+    env._namespace!.now = new Date(env._namespace!.now.getTime() + 60_000);
+    expect((await apply(env, "observe", 252)).status).toBe(200);
+    env._namespace!.now = new Date(env._namespace!.now.getTime() + 60_000);
+    expect((await apply(env, "observe", 253)).status).toBe(200);
+    env._namespace!.now = new Date(env._namespace!.now.getTime() + 60_000);
+    expect((await apply(env, "observe", 254)).status).toBe(200);
+
+    await env.STORE.delete(DELIVERY_V3_CUTOVER_AUDIT_KEY);
+    env._namespace!.now = new Date(env._namespace!.now.getTime() + 60_000);
+    const missingMarker = await apply(env, "observe", 255);
+    expect(missingMarker.status).toBe(503);
+    expect(await missingMarker.json()).toMatchObject({
+      phase: "locked",
+      automatic: "locked",
+    });
+  });
+
+  it("returns 409 instead of control_state_invalid when observe is called while blocked in sealed with 2 observations", async () => {
+    const kv = memoryKv();
+    const env = envWith(kv);
+    env.DELIVERY_V2_CUTOVER_TOKEN = TOKEN;
+    expect((await apply(env, "inventory", 260)).status).toBe(200);
+    expect((await apply(env, "provider-fence", 261, ATTESTATION)).status).toBe(200);
+    env._namespace!.now = new Date(env._namespace!.now.getTime() + 60_000);
+    expect((await apply(env, "observe", 262)).status).toBe(200);
+    env._namespace!.now = new Date(env._namespace!.now.getTime() + 60_000);
+    expect((await apply(env, "observe", 263)).status).toBe(200);
+    env._namespace!.now = new Date(env._namespace!.now.getTime() + 60_000);
+    expect((await apply(env, "observe", 264)).status).toBe(200);
+
+    // Trigger a legitimate blocked state in sealed (recoverPhase: "sealed", observations: 2)
+    // by transiently failing the marker read inside seal after beginAction validated it.
+    let failOnNextMarkerRead = false;
+    const origGet = kv.get.bind(kv);
+    let markerReads = 0;
+    kv.get = async (key: string) => {
+      if (key === DELIVERY_V3_CUTOVER_AUDIT_KEY && failOnNextMarkerRead) {
+        markerReads += 1;
+        // beginAction reads marker twice (readAuditMarkerBinding + authoritativeMarkerMatchesControl);
+        // fail the 3rd read inside executeAction("seal").
+        if (markerReads === 3) {
+          throw new Error("transient KV read failure");
+        }
+      }
+      return origGet(key);
+    };
+    failOnNextMarkerRead = true;
+    const failedSeal = await apply(env, "seal", 265);
+    failOnNextMarkerRead = false;
+    expect(failedSeal.status).toBe(503);
+    expect(await failedSeal.json()).toMatchObject({
+      phase: "blocked",
+      automatic: "locked",
+      blocked: { code: "marker_observation_unavailable" },
+      markerAudit: { observations: 2 },
+    });
+
+    env._namespace!.now = new Date(env._namespace!.now.getTime() + 60_000);
+    const observeWhileBlocked = await apply(env, "observe", 266);
+    expect(observeWhileBlocked.status).toBe(409);
+    expect(await observeWhileBlocked.json()).toMatchObject({
+      phase: "blocked",
+      blocked: { code: "marker_observation_unavailable" },
+      markerAudit: { observations: 2 },
+    });
+
+    const recoveredSeal = await apply(env, "seal", 267);
+    expect(recoveredSeal.status).toBe(200);
+    expect(await recoveredSeal.json()).toMatchObject({
+      phase: "ready",
+      automatic: "ready",
+    });
+  });
+
   it("repairs a deleted marker from valid control and a corrupted control from a valid MACed marker", async () => {
     const firstKv = memoryKv();
     const first = envWith(firstKv);
@@ -3180,6 +3322,273 @@ describe("delivery scope routing", () => {
       ([, init]) => (init?.headers as Record<string, string>)["Idempotency-Key"],
     );
     expect(new Set(keys).size).toBe(2);
+  });
+
+  it("enforces test DAILY_QUOTA per verified recipient across multiple tokens and concurrent requests", async () => {
+    const kv = memoryKv();
+    const env = envWith(kv, { quota: 5 });
+    await completeCutover(env);
+    const tokens: string[] = [];
+    for (let i = 0; i < 8; i += 1) {
+      const token = `device-multi-${i}`;
+      tokens.push(token);
+      await putBoundDeviceFixture(
+        kv,
+        env,
+        token,
+        i % 2 === 0 ? "recipient@example.com" : "Recipient@Example.com",
+      );
+    }
+    // Also add a legacy device: token and a newly verified v2 token for the same inbox.
+    const legacyHash = await hashDeviceToken("legacy-device", env.TOKEN_SECRET);
+    kv._map.set(`device:${legacyHash}`, JSON.stringify({
+      email: "recipient@example.com",
+      createdAt: new Date(env._namespace!.now.getTime() + 1).toISOString(),
+    }));
+    await putPending(env, "fresh-verify-pending", "RECIPIENT@example.com");
+    const verified = await worker.fetch(
+      new Request("https://relay.test/v1/verify?token=fresh-verify-pending"),
+      env,
+    );
+    const freshlyIssuedToken = disclosedDeviceToken(await verified.text())!;
+    tokens.push("legacy-device", freshlyIssuedToken);
+
+    const provider = providerSuccess("msg_test_quota");
+    vi.stubGlobal("fetch", provider);
+
+    const responses = await Promise.all(
+      tokens.map((token, idx) =>
+        worker.fetch(
+          deliveryRequest({
+            token,
+            key: `arxiv-daily:test:${idx.toString(16).padStart(32, "0")}`,
+          }),
+          env,
+        )
+      ),
+    );
+
+    const statuses = responses.map((response) => response.status).sort();
+    expect(statuses).toEqual([200, 200, 200, 200, 200, 429, 429, 429, 429, 429]);
+    expect(provider).toHaveBeenCalledTimes(5);
+    expect(recipientDurables(env)).toHaveLength(0);
+
+    const recipientIdentity = await hashRecipientIdentity(
+      "recipient@example.com",
+      IDENTITY_SECRET,
+    );
+    const quotaDurable = env._namespace!.durables.get(
+      `recipient-test-quota-v2:${recipientIdentity}`,
+    )!;
+    expect(quotaDurable).toBeDefined();
+    const stored = JSON.stringify(Array.from(quotaDurable.records));
+    expect(stored).not.toContain("recipient@example.com");
+    expect(stored).not.toContain(freshlyIssuedToken);
+    expect(stored).not.toContain("msg_test_quota");
+  });
+
+  it("replays done test sends when recipient test quota is exhausted without affecting automatic quota or other recipients", async () => {
+    const kv = memoryKv();
+    const env = envWith(kv, { quota: 1 });
+    await completeCutover(env);
+    await putBoundDeviceFixture(kv, env, "device-one", "recipient@example.com");
+    await putBoundDeviceFixture(kv, env, "device-two", "recipient@example.com");
+    await putBoundDeviceFixture(kv, env, "other-device", "other@example.com");
+    const provider = providerSuccess("msg_ok");
+    vi.stubGlobal("fetch", provider);
+
+    const first = await worker.fetch(
+      deliveryRequest({ token: "device-one", key: TEST_KEY_A }),
+      env,
+    );
+    const blockedSecondToken = await worker.fetch(
+      deliveryRequest({ token: "device-two", key: TEST_KEY_A }),
+      env,
+    );
+    const replayFirst = await worker.fetch(
+      deliveryRequest({ token: "device-one", key: TEST_KEY_A }),
+      env,
+    );
+    const autoSend = await worker.fetch(
+      deliveryRequest({ token: "device-two", key: AUTO_KEY_A }),
+      env,
+    );
+    const otherRecipientTest = await worker.fetch(
+      deliveryRequest({
+        token: "other-device",
+        to: "other@example.com",
+        key: TEST_KEY_A,
+      }),
+      env,
+    );
+
+    expect(first.status).toBe(200);
+    expect(blockedSecondToken.status).toBe(429);
+    expect(await blockedSecondToken.json()).toEqual({
+      error: "daily quota exceeded (1 per UTC day)",
+      quota: 1,
+    });
+    expect(replayFirst.status).toBe(200);
+    expect(await replayFirst.json()).toEqual({ ok: true });
+    expect(autoSend.status).toBe(200);
+    expect(otherRecipientTest.status).toBe(200);
+    expect(provider).toHaveBeenCalledTimes(3);
+  });
+
+  it("refunds recipient test quota across tokens on definitive rejection and keeps it blocking on ambiguous failure", async () => {
+    const rejectKv = memoryKv();
+    const rejectEnv = envWith(rejectKv, { quota: 1 });
+    await putBoundDeviceFixture(rejectKv, rejectEnv, "device-one", "recipient@example.com");
+    await putBoundDeviceFixture(rejectKv, rejectEnv, "device-two", "recipient@example.com");
+    const rejectProvider = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("bad request", { status: 422 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "msg_after_refund" }), { status: 200 }));
+    vi.stubGlobal("fetch", rejectProvider);
+
+    const rejected = await worker.fetch(
+      deliveryRequest({ token: "device-one", key: TEST_KEY_A }),
+      rejectEnv,
+    );
+    const allowedAfterRefund = await worker.fetch(
+      deliveryRequest({ token: "device-two", key: TEST_KEY_B }),
+      rejectEnv,
+    );
+    const replayedRejection = await worker.fetch(
+      deliveryRequest({ token: "device-one", key: TEST_KEY_A }),
+      rejectEnv,
+    );
+
+    expect(rejected.status).toBe(422);
+    expect(allowedAfterRefund.status).toBe(200);
+    expect(replayedRejection.status).toBe(422);
+    expect(rejectProvider).toHaveBeenCalledTimes(2);
+
+    const ambigKv = memoryKv();
+    const ambigEnv = envWith(ambigKv, { quota: 1 });
+    await putBoundDeviceFixture(ambigKv, ambigEnv, "device-one", "recipient@example.com");
+    await putBoundDeviceFixture(ambigKv, ambigEnv, "device-two", "recipient@example.com");
+    const ambigProvider = vi.fn(async () => new Response("upstream error", { status: 500 }));
+    vi.stubGlobal("fetch", ambigProvider);
+
+    const ambiguous = await worker.fetch(
+      deliveryRequest({ token: "device-one", key: TEST_KEY_A }),
+      ambigEnv,
+    );
+    const blockedAfterAmbiguous = await worker.fetch(
+      deliveryRequest({ token: "device-two", key: TEST_KEY_B }),
+      ambigEnv,
+    );
+
+    expect(ambiguous.status).toBe(502);
+    expect(blockedAfterAmbiguous.status).toBe(429);
+    expect(ambigProvider).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps recipient test quota across TOKEN_SECRET rotation, resets next UTC day, and prunes old days", async () => {
+    const kv = memoryKv();
+    const env = envWith(kv, { quota: 1 });
+    await completeCutover(env);
+    await putPending(env, "test-quota-rot-1", "recipient@example.com");
+    const v1 = await worker.fetch(
+      new Request("https://relay.test/v1/verify?token=test-quota-rot-1"),
+      env,
+    );
+    const token1 = disclosedDeviceToken(await v1.text())!;
+    const provider = providerSuccess("msg_rot");
+    vi.stubGlobal("fetch", provider);
+
+    expect(
+      (await worker.fetch(deliveryRequest({ token: token1, key: TEST_KEY_A }), env)).status,
+    ).toBe(200);
+
+    env.TOKEN_SECRET = "rotated-token-secret-for-test-quota";
+    await putPending(env, "test-quota-rot-2", "recipient@example.com");
+    const v2 = await worker.fetch(
+      new Request("https://relay.test/v1/verify?token=test-quota-rot-2"),
+      env,
+    );
+    const token2 = disclosedDeviceToken(await v2.text())!;
+
+    const blockedSameDay = await worker.fetch(
+      deliveryRequest({ token: token2, key: TEST_KEY_B }),
+      env,
+    );
+    expect(blockedSameDay.status).toBe(429);
+    expect(provider).toHaveBeenCalledTimes(1);
+
+    // Next UTC day opens a fresh quota slot.
+    env._namespace!.now = new Date("2026-08-11T00:00:00.000Z");
+    const allowedNextDay = await worker.fetch(
+      deliveryRequest({ token: token2, key: TEST_KEY_B }),
+      env,
+    );
+    expect(allowedNextDay.status).toBe(200);
+    expect(provider).toHaveBeenCalledTimes(2);
+
+    // Two days later, older UTC day keys are pruned cleanly.
+    env._namespace!.now = new Date("2026-08-13T00:00:00.000Z");
+    const keyDay3 = `arxiv-daily:test:${"e".repeat(32)}`;
+    expect(
+      (await worker.fetch(deliveryRequest({ token: token2, key: keyDay3 }), env)).status,
+    ).toBe(200);
+    const recipientIdentity = await hashRecipientIdentity(
+      "recipient@example.com",
+      IDENTITY_SECRET,
+    );
+    const quotaKeys = Array.from(
+      env._namespace!.durables.get(`recipient-test-quota-v2:${recipientIdentity}`)!.records.keys(),
+    );
+    expect(quotaKeys).toEqual(["test-quota:v2:2026-08-13"]);
+  });
+
+  it("handles test quota reservation retry idempotently and fails closed on corrupt quota state", async () => {
+    const kv = memoryKv();
+    const env = envWith(kv, { quota: 1 });
+    await putBoundDeviceFixture(kv, env, "device-one", "recipient@example.com");
+    await putBoundDeviceFixture(kv, env, "device-two", "recipient@example.com");
+    const provider = providerSuccess("msg_retry_ok");
+    vi.stubGlobal("fetch", provider);
+
+    const deviceOneId = await hashDeviceToken("device-one", env.TOKEN_SECRET);
+    env._namespace!.get(env._namespace!.idFromName(`device-v2:${deviceOneId}`));
+    const deviceOneDurable = env._namespace!.durables.get(`device-v2:${deviceOneId}`)!;
+    deviceOneDurable.failPutPrefixes.add("ledger:v2:");
+
+    const failedCommit = await worker.fetch(
+      deliveryRequest({ token: "device-one", key: TEST_KEY_A }),
+      env,
+    );
+    expect(failedCommit.status).toBe(503);
+    expect(provider).not.toHaveBeenCalled();
+
+    // Retrying the same key reuses its idempotent recipient quota reservation.
+    deviceOneDurable.failPutPrefixes.delete("ledger:v2:");
+    const retried = await worker.fetch(
+      deliveryRequest({ token: "device-one", key: TEST_KEY_A }),
+      env,
+    );
+    expect(retried.status).toBe(200);
+    expect(provider).toHaveBeenCalledTimes(1);
+
+    // Corrupting recipient test quota state fails closed before calling provider.
+    const recipientIdentity = await hashRecipientIdentity(
+      "recipient@example.com",
+      IDENTITY_SECRET,
+    );
+    env._namespace!.durables.get(
+      `recipient-test-quota-v2:${recipientIdentity}`,
+    )!.records.set("test-quota:v2:2026-08-10", { schemaVersion: 99, reserved: "bad" });
+    const failedClosed = await worker.fetch(
+      deliveryRequest({ token: "device-two", key: TEST_KEY_B }),
+      env,
+    );
+    expect(failedClosed.status).toBe(503);
+    expect(await failedClosed.json()).toEqual({
+      error: "delivery ledger is unavailable",
+      ambiguous: false,
+    });
+    expect(provider).toHaveBeenCalledTimes(1);
   });
 
   it("isolates different recipients that use the same client key", async () => {

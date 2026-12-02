@@ -31,6 +31,11 @@ const AUTO_LEDGER_LIMIT = 5_000;
 const TEST_LEDGER_LIMIT = 1_000;
 const TEST_TERMINAL_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const PRE_ATTEMPT_RECOVERY_GRACE_MS = 5 * 60 * 1000;
+const TEST_QUOTA_OBJECT_PREFIX = "recipient-test-quota-v2:";
+const TEST_QUOTA_RESERVE_PATH = "/quota/test/reserve";
+const TEST_QUOTA_RELEASE_PATH = "/quota/test/release";
+const TEST_QUOTA_STORAGE_PREFIX = "test-quota:v2:";
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 interface LedgerIndexEntry {
   keyHash: string;
@@ -85,7 +90,25 @@ interface ImmediateResponse {
 
 type PrepareResult = PreparedDelivery | ImmediateResponse;
 
-/** Recipient automatic and device test requests serialize within their scope. */
+interface TestQuotaDayRecord {
+  schemaVersion: 1;
+  reserved: string[];
+}
+
+interface TestQuotaReserveResult {
+  allowed: boolean;
+  used: number;
+  limit: number;
+}
+
+type LocalTestPrepareResult =
+  | PrepareResult
+  | { kind: "reserve"; quotaDay: string; quotaKey: string };
+
+/**
+ * Recipient automatic gates, device test ledgers, recipient-scoped test daily
+ * quotas, and cutover control serialize within their respective scopes.
+ */
 export class DeliverGate {
   constructor(
     private readonly state: DurableObjectState,
@@ -101,6 +124,13 @@ export class DeliverGate {
       request,
     );
     if (control) return control;
+    const testQuota = await handleTestQuotaFetch(
+      this.state,
+      this.env,
+      this.now,
+      request,
+    );
+    if (testQuota) return testQuota;
     if (request.method !== "POST") {
       return Response.json({ error: "method not allowed" }, { status: 405 });
     }
@@ -335,6 +365,18 @@ export class DeliverGate {
     legacyEvidence: LegacyDeliveryEvidence,
     now: Date,
   ): Promise<PrepareResult> {
+    if (request.keyKind === "test") {
+      return this.prepareTest(request, device, now);
+    }
+    return this.prepareAuto(request, device, legacyEvidence, now);
+  }
+
+  private async prepareAuto(
+    request: ValidatedDeliverRequest,
+    device: AuthenticatedDevice,
+    legacyEvidence: LegacyDeliveryEvidence,
+    now: Date,
+  ): Promise<PrepareResult> {
     const ledgerKey = `${LEDGER_PREFIX}${request.logicalKeyHash}`;
     return this.state.storage.transaction(async (txn) => {
       const index = await readIndex(txn);
@@ -350,94 +392,20 @@ export class DeliverGate {
         ? undefined
         : normalizeLedgerRecord(existingRaw);
       if (existing) {
-        if (
-          (request.keyKind === "auto"
-            ? existing.deviceIdentity !== undefined
-            : existing.deviceIdentity !== device.identity) ||
-          existing.recipientIdentity !== device.recipientIdentity ||
-          existing.fingerprint !== request.fingerprint ||
-          existing.keyKind !== request.keyKind
-        ) {
-          return {
-            kind: "response" as const,
-            response: Response.json(
-              { error: "idempotency key is already bound to another request" },
-              { status: 409 },
-            ),
-          };
-        }
-        if (existing.status === "legacy-done") {
-          return legacyImportResponse("done");
-        }
-        if (existing.status === "legacy-attempted") {
-          return legacyImportResponse("attempted");
-        }
-        if (existing.status === "done") {
-          if (!existing.response) throw new Error("done ledger response is missing");
-          return {
-            kind: "response" as const,
-            response: Response.json(existing.response, { status: 200 }),
-          };
-        }
-        if (existing.status === "rejected") {
-          if (!existing.rejectionStatus) {
-            throw new Error("rejected ledger response is missing");
-          }
-          return {
-            kind: "response" as const,
-            response: definitiveRejectionResponse(existing.rejectionStatus),
-          };
-        }
-        if (existing.status === "attempted") {
-          return {
-            kind: "response" as const,
-            response: Response.json(
-              { error: "delivery outcome is pending", ambiguous: true },
-              { status: 409 },
-            ),
-          };
-        }
-        if (existing.status === "reserved") {
-          if (request.keyKind === "auto" && legacyEvidence !== "none") {
-            const blocked: LedgerRecord = {
-              ...existing,
-              status: legacyEvidence === "attempted"
-                ? "legacy-attempted"
-                : "legacy-done",
-              attemptedAt: now.toISOString(),
-              updatedAt: now.toISOString(),
-              legacyImported: true,
-            };
-            await txn.put(ledgerKey, blocked);
-            return legacyImportResponse(legacyEvidence);
-          }
-          const age = now.getTime() - Date.parse(existing.pendingAt);
-          if (!Number.isFinite(age) || age < PRE_ATTEMPT_RECOVERY_GRACE_MS) {
-            return {
-              kind: "response" as const,
-              response: Response.json(
-                { error: "delivery reservation is still active", ambiguous: false },
-                { status: 409 },
-              ),
-            };
-          }
-          const recovered = {
-            ...existing,
-            updatedAt: now.toISOString(),
-            pendingAt: now.toISOString(),
-          };
-          await txn.put(ledgerKey, recovered);
-          return { kind: "send" as const, ledgerKey, record: recovered };
-        }
-        throw new Error("delivery ledger status is unsupported");
+        return resolveExistingLedger(
+          txn,
+          ledgerKey,
+          existing,
+          request,
+          device,
+          legacyEvidence,
+          now,
+        );
       } else {
         const used = index.entries.filter(
-          (entry) => entry.keyKind === request.keyKind,
+          (entry) => entry.keyKind === "auto",
         ).length;
-        const limit = request.keyKind === "auto"
-          ? AUTO_LEDGER_LIMIT
-          : TEST_LEDGER_LIMIT;
-        if (used >= limit) {
+        if (used >= AUTO_LEDGER_LIMIT) {
           return {
             kind: "response" as const,
             response: Response.json(
@@ -448,7 +416,7 @@ export class DeliverGate {
         }
       }
 
-      if (request.keyKind === "auto" && legacyEvidence !== "none") {
+      if (legacyEvidence !== "none") {
         const quotaDay = utcDateKey(now);
         const quotaKey = quotaStorageKey("auto", quotaDay);
         const used = normalizeQuota(await txn.get<unknown>(quotaKey));
@@ -491,7 +459,7 @@ export class DeliverGate {
       }
 
       const quotaDay = utcDateKey(now);
-      const quotaKey = quotaStorageKey(request.keyKind, quotaDay);
+      const quotaKey = quotaStorageKey("auto", quotaDay);
       const used = normalizeQuota(await txn.get<unknown>(quotaKey));
       const limit = dailyQuotaLimit(this.env);
       if (used >= limit) {
@@ -504,30 +472,142 @@ export class DeliverGate {
         };
       }
 
-      if (!existing) {
-        index.entries.push({
-          keyHash: request.logicalKeyHash,
-          keyKind: request.keyKind,
-        });
-        await txn.put(LEDGER_INDEX_KEY, index);
-      }
+      index.entries.push({
+        keyHash: request.logicalKeyHash,
+        keyKind: "auto",
+      });
+      await txn.put(LEDGER_INDEX_KEY, index);
 
       const createdAt = now.toISOString();
       const record: LedgerRecord = {
         schemaVersion: 2,
         keyHash: request.logicalKeyHash,
-        keyKind: request.keyKind,
-        ...(request.keyKind === "test" ? { deviceIdentity: device.identity } : {}),
+        keyKind: "auto",
         recipientIdentity: device.recipientIdentity,
         fingerprint: request.fingerprint,
         status: "reserved",
         createdAt,
-        updatedAt: now.toISOString(),
-        pendingAt: now.toISOString(),
+        updatedAt: createdAt,
+        pendingAt: createdAt,
         quotaDay,
         quotaReserved: true,
       };
       await txn.put(quotaKey, used + 1);
+      await txn.put(ledgerKey, record);
+      return { kind: "send" as const, ledgerKey, record };
+    });
+  }
+
+  private async prepareTest(
+    request: ValidatedDeliverRequest,
+    device: AuthenticatedDevice,
+    now: Date,
+  ): Promise<PrepareResult> {
+    const ledgerKey = `${LEDGER_PREFIX}${request.logicalKeyHash}`;
+    const quotaDay = utcDateKey(now);
+    const quotaKey = quotaStorageKey("test", quotaDay);
+    const limit = dailyQuotaLimit(this.env);
+    const local = await this.state.storage.transaction<LocalTestPrepareResult>(
+      async (txn) => {
+        const index = await readIndex(txn);
+        const existingRaw = await txn.get<unknown>(ledgerKey);
+        const indexed = index.entries.some(
+          (entry) => entry.keyHash === request.logicalKeyHash,
+        );
+        if ((existingRaw === undefined) !== !indexed) {
+          throw new Error("delivery ledger index binding is inconsistent");
+        }
+        const existing = existingRaw === undefined
+          ? undefined
+          : normalizeLedgerRecord(existingRaw);
+        if (existing) {
+          return resolveExistingLedger(
+            txn,
+            ledgerKey,
+            existing,
+            request,
+            device,
+            "none",
+            now,
+          );
+        }
+        const usedLedger = index.entries.filter(
+          (entry) => entry.keyKind === "test",
+        ).length;
+        if (usedLedger >= TEST_LEDGER_LIMIT) {
+          return {
+            kind: "response" as const,
+            response: Response.json(
+              { error: "delivery ledger capacity reached" },
+              { status: 507 },
+            ),
+          };
+        }
+        const localUsed = normalizeQuota(await txn.get<unknown>(quotaKey));
+        if (localUsed >= limit) {
+          return {
+            kind: "response" as const,
+            response: Response.json(
+              { error: `daily quota exceeded (${limit} per UTC day)`, quota: localUsed },
+              { status: 429 },
+            ),
+          };
+        }
+        return { kind: "reserve" as const, quotaDay, quotaKey };
+      },
+    );
+    if (local.kind !== "reserve") return local;
+
+    const reservation = await reserveRecipientTestQuota(
+      this.env,
+      device.recipientIdentity,
+      local.quotaDay,
+      request.logicalKeyHash,
+    );
+    if (!reservation.allowed) {
+      return {
+        kind: "response",
+        response: Response.json(
+          {
+            error: `daily quota exceeded (${reservation.limit} per UTC day)`,
+            quota: reservation.used,
+          },
+          { status: 429 },
+        ),
+      };
+    }
+
+    return this.state.storage.transaction(async (txn) => {
+      const index = await readIndex(txn);
+      const existingRaw = await txn.get<unknown>(ledgerKey);
+      const indexed = index.entries.some(
+        (entry) => entry.keyHash === request.logicalKeyHash,
+      );
+      if (existingRaw !== undefined || indexed) {
+        throw new Error("delivery ledger changed during test quota reservation");
+      }
+      const localUsed = normalizeQuota(await txn.get<unknown>(local.quotaKey));
+      index.entries.push({
+        keyHash: request.logicalKeyHash,
+        keyKind: "test",
+      });
+      const createdAt = now.toISOString();
+      const record: LedgerRecord = {
+        schemaVersion: 2,
+        keyHash: request.logicalKeyHash,
+        keyKind: "test",
+        deviceIdentity: device.identity,
+        recipientIdentity: device.recipientIdentity,
+        fingerprint: request.fingerprint,
+        status: "reserved",
+        createdAt,
+        updatedAt: createdAt,
+        pendingAt: createdAt,
+        quotaDay: local.quotaDay,
+        quotaReserved: true,
+      };
+      await txn.put(LEDGER_INDEX_KEY, index);
+      await txn.put(local.quotaKey, localUsed + 1);
       await txn.put(ledgerKey, record);
       return { kind: "send" as const, ledgerKey, record };
     });
@@ -539,7 +619,7 @@ export class DeliverGate {
     rejectionStatus: 422 | 429,
     now: Date,
   ): Promise<void> {
-    await this.state.storage.transaction(async (txn) => {
+    const committed = await this.state.storage.transaction(async (txn) => {
       const current = normalizeLedgerRecord(await txn.get<unknown>(ledgerKey));
       if (
         current.status !== "attempted" ||
@@ -561,7 +641,21 @@ export class DeliverGate {
         rejectedAt: now.toISOString(),
         rejectionStatus,
       } satisfies LedgerRecord);
+      return {
+        keyKind: current.keyKind,
+        recipientIdentity: current.recipientIdentity,
+        quotaDay: current.quotaDay,
+        keyHash: current.keyHash,
+      };
     });
+    if (committed.keyKind === "test") {
+      await releaseRecipientTestQuota(
+        this.env,
+        committed.recipientIdentity,
+        committed.quotaDay,
+        committed.keyHash,
+      ).catch(() => undefined);
+    }
   }
 
   private async cleanupExpiredTests(now: Date): Promise<void> {
@@ -601,6 +695,301 @@ export class DeliverGate {
       now.getTime() + TEST_TERMINAL_RETENTION_MS,
     );
   }
+}
+
+async function resolveExistingLedger(
+  txn: DurableObjectTransaction,
+  ledgerKey: string,
+  existing: LedgerRecord,
+  request: ValidatedDeliverRequest,
+  device: AuthenticatedDevice,
+  legacyEvidence: LegacyDeliveryEvidence,
+  now: Date,
+): Promise<PrepareResult> {
+  if (
+    (request.keyKind === "auto"
+      ? existing.deviceIdentity !== undefined
+      : existing.deviceIdentity !== device.identity) ||
+    existing.recipientIdentity !== device.recipientIdentity ||
+    existing.fingerprint !== request.fingerprint ||
+    existing.keyKind !== request.keyKind
+  ) {
+    return {
+      kind: "response",
+      response: Response.json(
+        { error: "idempotency key is already bound to another request" },
+        { status: 409 },
+      ),
+    };
+  }
+  if (existing.status === "legacy-done") {
+    return legacyImportResponse("done");
+  }
+  if (existing.status === "legacy-attempted") {
+    return legacyImportResponse("attempted");
+  }
+  if (existing.status === "done") {
+    if (!existing.response) throw new Error("done ledger response is missing");
+    return {
+      kind: "response",
+      response: Response.json(existing.response, { status: 200 }),
+    };
+  }
+  if (existing.status === "rejected") {
+    if (!existing.rejectionStatus) {
+      throw new Error("rejected ledger response is missing");
+    }
+    return {
+      kind: "response",
+      response: definitiveRejectionResponse(existing.rejectionStatus),
+    };
+  }
+  if (existing.status === "attempted") {
+    return {
+      kind: "response",
+      response: Response.json(
+        { error: "delivery outcome is pending", ambiguous: true },
+        { status: 409 },
+      ),
+    };
+  }
+  if (existing.status === "reserved") {
+    if (request.keyKind === "auto" && legacyEvidence !== "none") {
+      const blocked: LedgerRecord = {
+        ...existing,
+        status: legacyEvidence === "attempted"
+          ? "legacy-attempted"
+          : "legacy-done",
+        attemptedAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+        legacyImported: true,
+      };
+      await txn.put(ledgerKey, blocked);
+      return legacyImportResponse(legacyEvidence);
+    }
+    const age = now.getTime() - Date.parse(existing.pendingAt);
+    if (!Number.isFinite(age) || age < PRE_ATTEMPT_RECOVERY_GRACE_MS) {
+      return {
+        kind: "response",
+        response: Response.json(
+          { error: "delivery reservation is still active", ambiguous: false },
+          { status: 409 },
+        ),
+      };
+    }
+    const recovered: LedgerRecord = {
+      ...existing,
+      updatedAt: now.toISOString(),
+      pendingAt: now.toISOString(),
+    };
+    await txn.put(ledgerKey, recovered);
+    return { kind: "send", ledgerKey, record: recovered };
+  }
+  throw new Error("delivery ledger status is unsupported");
+}
+
+async function handleTestQuotaFetch(
+  state: DurableObjectState,
+  env: Env,
+  now: () => Date,
+  request: Request,
+): Promise<Response | undefined> {
+  const path = new URL(request.url).pathname;
+  if (path !== TEST_QUOTA_RESERVE_PATH && path !== TEST_QUOTA_RELEASE_PATH) {
+    return undefined;
+  }
+  if (request.method !== "POST") {
+    return Response.json({ error: "method not allowed" }, { status: 405 });
+  }
+  let body: Record<string, unknown>;
+  try {
+    body = parseJsonObject(await request.text());
+  } catch {
+    return Response.json({ error: "invalid test quota request" }, { status: 400 });
+  }
+  const day = body.day;
+  const keyHash = body.keyHash;
+  if (
+    Object.keys(body).some((key) => key !== "day" && key !== "keyHash") ||
+    !isUtcDateKey(day) ||
+    typeof keyHash !== "string" ||
+    !isHash(keyHash)
+  ) {
+    return Response.json({ error: "invalid test quota request" }, { status: 400 });
+  }
+
+  return state.blockConcurrencyWhile(async () => {
+    try {
+      return await state.storage.transaction(async (txn) => {
+        const storageKey = `${TEST_QUOTA_STORAGE_PREFIX}${day}`;
+        if (path === TEST_QUOTA_RESERVE_PATH) {
+          const limit = dailyQuotaLimit(env);
+          const record = normalizeTestQuotaDayRecord(
+            await txn.get<unknown>(storageKey),
+          );
+          if (record.reserved.includes(keyHash)) {
+            return Response.json(
+              { allowed: true, used: record.reserved.length, limit },
+              { status: 200 },
+            );
+          }
+          if (record.reserved.length >= limit) {
+            return Response.json(
+              { allowed: false, used: record.reserved.length, limit },
+              { status: 429 },
+            );
+          }
+          await pruneExpiredTestQuotaDays(txn, now(), day);
+          const updated: TestQuotaDayRecord = {
+            schemaVersion: 1,
+            reserved: [...record.reserved, keyHash],
+          };
+          await txn.put(storageKey, updated);
+          return Response.json(
+            { allowed: true, used: updated.reserved.length, limit },
+            { status: 200 },
+          );
+        }
+
+        const raw = await txn.get<unknown>(storageKey);
+        await pruneExpiredTestQuotaDays(txn, now(), day);
+        if (raw === undefined) {
+          return Response.json({ released: true, used: 0 }, { status: 200 });
+        }
+        const record = normalizeTestQuotaDayRecord(raw);
+        const remaining = record.reserved.filter((entry) => entry !== keyHash);
+        if (remaining.length !== record.reserved.length) {
+          if (remaining.length === 0) {
+            await txn.delete(storageKey);
+          } else {
+            await txn.put(storageKey, {
+              schemaVersion: 1,
+              reserved: remaining,
+            } satisfies TestQuotaDayRecord);
+          }
+        }
+        return Response.json(
+          { released: true, used: remaining.length },
+          { status: 200 },
+        );
+      });
+    } catch {
+      return Response.json(
+        { error: "delivery ledger is unavailable", ambiguous: false },
+        { status: 503 },
+      );
+    }
+  });
+}
+
+async function reserveRecipientTestQuota(
+  env: Env,
+  recipientIdentity: string,
+  day: string,
+  keyHash: string,
+): Promise<TestQuotaReserveResult> {
+  const gate = env.DELIVER_GATE;
+  if (!gate) {
+    throw new Error("delivery test quota binding is missing");
+  }
+  const stub = gate.get(
+    gate.idFromName(`${TEST_QUOTA_OBJECT_PREFIX}${recipientIdentity}`),
+  );
+  const response = await stub.fetch(
+    new Request(`https://deliver-gate${TEST_QUOTA_RESERVE_PATH}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ day, keyHash }),
+    }),
+  );
+  if (response.status !== 200 && response.status !== 429) {
+    throw new Error("recipient test quota is unavailable");
+  }
+  const body = parseJsonObject(await response.text());
+  const allowed = body.allowed;
+  const used = body.used;
+  const limit = body.limit;
+  if (
+    typeof allowed !== "boolean" ||
+    typeof used !== "number" ||
+    !Number.isSafeInteger(used) ||
+    used < 0 ||
+    typeof limit !== "number" ||
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    (response.status === 200 ? !allowed : allowed)
+  ) {
+    throw new Error("recipient test quota response is invalid");
+  }
+  return { allowed, used, limit };
+}
+
+async function releaseRecipientTestQuota(
+  env: Env,
+  recipientIdentity: string,
+  day: string,
+  keyHash: string,
+): Promise<void> {
+  const gate = env.DELIVER_GATE;
+  if (!gate) return;
+  const stub = gate.get(
+    gate.idFromName(`${TEST_QUOTA_OBJECT_PREFIX}${recipientIdentity}`),
+  );
+  await stub.fetch(
+    new Request(`https://deliver-gate${TEST_QUOTA_RELEASE_PATH}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ day, keyHash }),
+    }),
+  );
+}
+
+async function pruneExpiredTestQuotaDays(
+  txn: DurableObjectTransaction,
+  now: Date,
+  activeDay: string,
+): Promise<void> {
+  const cutoffDay = previousUtcDateKey(utcDateKey(now));
+  const entries = await txn.list({ prefix: TEST_QUOTA_STORAGE_PREFIX });
+  for (const key of entries.keys()) {
+    const day = key.slice(TEST_QUOTA_STORAGE_PREFIX.length);
+    if (day !== activeDay && (!isUtcDateKey(day) || day < cutoffDay)) {
+      await txn.delete(key);
+    }
+  }
+}
+
+function normalizeTestQuotaDayRecord(raw: unknown): TestQuotaDayRecord {
+  if (raw === undefined) return { schemaVersion: 1, reserved: [] };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("test quota record is invalid");
+  }
+  const value = raw as { schemaVersion?: unknown; reserved?: unknown };
+  if (value.schemaVersion !== 1 || !Array.isArray(value.reserved)) {
+    throw new Error("test quota record is invalid");
+  }
+  const seen = new Set<string>();
+  const reserved: string[] = [];
+  for (const entry of value.reserved) {
+    if (typeof entry !== "string" || !isHash(entry) || seen.has(entry)) {
+      throw new Error("test quota entry is invalid");
+    }
+    seen.add(entry);
+    reserved.push(entry);
+  }
+  return { schemaVersion: 1, reserved };
+}
+
+function isUtcDateKey(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return false;
+  }
+  const parsed = Date.parse(`${value}T00:00:00.000Z`);
+  return Number.isFinite(parsed) && utcDateKey(new Date(parsed)) === value;
+}
+
+function previousUtcDateKey(day: string): string {
+  return utcDateKey(new Date(Date.parse(`${day}T00:00:00.000Z`) - DAY_MS));
 }
 
 async function readIndex(storage: DurableObjectTransaction): Promise<LedgerIndex> {
