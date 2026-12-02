@@ -43,15 +43,24 @@ export class RecentDatesCache {
     dates: new Set(),
     refreshedAt: 0,
   };
-  private inFlight: Promise<RecentDatesSnapshot> | null = null;
+  private cachedCategoriesKey: string | null = null;
+  private inFlight: {
+    categoriesKey: string;
+    promise: Promise<RecentDatesSnapshot>;
+  } | null = null;
+  private refreshSeq = 0;
 
   constructor(private readonly deps: RecentDatesCacheDeps) {}
 
   snapshot(): RecentDatesSnapshot {
+    if (this.isStaleForCurrentCategories()) {
+      return { status: "idle", dates: new Set(), refreshedAt: 0 };
+    }
     return cloneSnapshot(this.state);
   }
 
   hasDate(date: string): boolean {
+    if (this.isStaleForCurrentCategories()) return false;
     return this.state.dates.has(date);
   }
 
@@ -96,28 +105,42 @@ export class RecentDatesCache {
   }
 
   private ensureRefresh(): Promise<RecentDatesSnapshot> {
-    if (this.inFlight) return this.inFlight;
+    const categories = arxivCategories(this.deps.getSettings().arxiv);
+    const categoriesKey = categoriesCacheKey(categories);
+    if (this.inFlight && this.inFlight.categoriesKey === categoriesKey) {
+      return this.inFlight.promise;
+    }
     const now = (this.deps.now ?? (() => new Date()))().getTime();
     const ttlMs = this.deps.ttlMs ?? DEFAULT_RECENT_DATES_TTL_MS;
     if (
       this.state.status === "ready" &&
+      this.cachedCategoriesKey === categoriesKey &&
       now - this.state.refreshedAt < ttlMs
     ) {
       return Promise.resolve(this.snapshot());
     }
-    const refresh = this.doRefresh().finally(() => {
-      if (this.inFlight === refresh) this.inFlight = null;
+    const seq = ++this.refreshSeq;
+    const refresh = this.doRefresh(categories, categoriesKey, seq).finally(() => {
+      if (this.inFlight?.promise === refresh) this.inFlight = null;
     });
-    this.inFlight = refresh;
+    this.inFlight = { categoriesKey, promise: refresh };
     // A caller may stop waiting after cancellation while the host request keeps
     // running. Keep the shared refresh observed until another caller joins it.
     void refresh.catch(() => undefined);
     return refresh;
   }
 
-  private async doRefresh(): Promise<RecentDatesSnapshot> {
-    const settings = this.deps.getSettings();
-    const categories = arxivCategories(settings.arxiv);
+  private isStaleForCurrentCategories(): boolean {
+    if (this.cachedCategoriesKey === null) return false;
+    const currentKey = categoriesCacheKey(arxivCategories(this.deps.getSettings().arxiv));
+    return this.cachedCategoriesKey !== currentKey;
+  }
+
+  private async doRefresh(
+    categories: string[],
+    categoriesKey: string,
+    seq: number,
+  ): Promise<RecentDatesSnapshot> {
     const fetcher = this.deps.buildFetcher();
     const dates = new Set<string>();
     const errors: string[] = [];
@@ -142,7 +165,11 @@ export class RecentDatesCache {
     }
 
     const refreshedAt = (this.deps.now ?? (() => new Date()))().getTime();
-    this.state =
+    const preservedDates =
+      this.cachedCategoriesKey === categoriesKey
+        ? new Set(this.state.dates)
+        : new Set<string>();
+    const nextState: RecentDatesSnapshot =
       dates.size > 0
         ? {
             status: "ready",
@@ -152,15 +179,20 @@ export class RecentDatesCache {
           }
         : {
             status: "failed",
-            dates: new Set(),
+            dates: preservedDates,
             refreshedAt,
             error: errors.join("; ") || "no /recent dates found",
           };
 
+    if (seq === this.refreshSeq) {
+      this.state = nextState;
+      this.cachedCategoriesKey = categoriesKey;
+    }
+
     this.deps.logger.debug(
-      `recent dates refreshed: ${this.state.status}, ${this.state.dates.size} dates`,
+      `recent dates refreshed: ${nextState.status}, ${nextState.dates.size} dates`,
     );
-    return this.snapshot();
+    return cloneSnapshot(nextState);
   }
 }
 
@@ -214,6 +246,10 @@ function callerWait<T>(
       cleanup();
     },
   };
+}
+
+function categoriesCacheKey(categories: readonly string[]): string {
+  return [...new Set(categories)].sort().join("\u0000");
 }
 
 function cloneSnapshot(snapshot: RecentDatesSnapshot): RecentDatesSnapshot {

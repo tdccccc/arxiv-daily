@@ -368,4 +368,101 @@ describe("RecentDatesCache", () => {
       vi.useRealTimers();
     }
   });
+
+  it("preserves previously cached dates when a subsequent refresh transiently fails", async () => {
+    let nowMs = Date.parse("2026-06-23T01:00:00Z");
+    const fetcher = {
+      fetchRecent: vi
+        .fn()
+        .mockResolvedValueOnce(recentHtml("2026-06-22", "2606.00001"))
+        .mockRejectedValueOnce(new Error("arXiv 503"))
+        .mockResolvedValueOnce(recentHtml("2026-06-23", "2606.00002")),
+    };
+    const cache = new RecentDatesCache({
+      markupParser,
+      getSettings: () => settingsWithCategories(["cs.CL"]),
+      buildFetcher: () => fetcher,
+      logger: { debug: vi.fn(), warn: vi.fn() },
+      now: () => new Date(nowMs),
+    });
+
+    const first = await cache.refresh();
+    expect(first.status).toBe("ready");
+    expect(cache.hasDate("2026-06-22")).toBe(true);
+
+    nowMs += 10 * 60_000 + 1;
+    const failed = await cache.refresh();
+    expect(failed.status).toBe("failed");
+    expect(failed.error).toContain("arXiv 503");
+    expect(failed.dates.has("2026-06-22")).toBe(true);
+    expect(cache.hasDate("2026-06-22")).toBe(true);
+
+    // Failed state still retries inside TTL and replaces dates once recovered.
+    nowMs += 30_000;
+    const recovered = await cache.refresh();
+    expect(recovered.status).toBe("ready");
+    expect(recovered.dates.has("2026-06-23")).toBe(true);
+    expect(fetcher.fetchRecent).toHaveBeenCalledTimes(3);
+  });
+
+  it("invalidates cached dates immediately when subscribed arxiv.categories change", async () => {
+    let nowMs = Date.parse("2026-06-23T01:00:00Z");
+    let categories = ["cs.CL"];
+    const fetcher = {
+      fetchRecent: vi.fn(async (category: string) =>
+        category === "cs.CL"
+          ? recentHtml("2026-06-22", "2606.00001")
+          : recentHtml("2026-06-19", "2606.00002"),
+      ),
+    };
+    const cache = new RecentDatesCache({
+      markupParser,
+      getSettings: () => settingsWithCategories(categories),
+      buildFetcher: () => fetcher,
+      logger: { debug: vi.fn(), warn: vi.fn() },
+      now: () => new Date(nowMs),
+    });
+
+    await cache.refresh();
+    expect(cache.hasDate("2026-06-22")).toBe(true);
+
+    // Switch categories inside the 10-minute TTL.
+    nowMs += 60_000;
+    categories = ["astro-ph"];
+    expect(cache.snapshot().status).toBe("idle");
+    expect(cache.hasDate("2026-06-22")).toBe(false);
+
+    const refreshed = await cache.refresh();
+    expect(refreshed.status).toBe("ready");
+    expect(refreshed.dates.has("2026-06-19")).toBe(true);
+    expect(refreshed.dates.has("2026-06-22")).toBe(false);
+    expect(fetcher.fetchRecent).toHaveBeenCalledTimes(2);
+    expect(fetcher.fetchRecent).toHaveBeenLastCalledWith("astro-ph");
+  });
+
+  it("does not leak old category dates when a refresh fails right after categories change", async () => {
+    let categories = ["cs.CL"];
+    const fetcher = {
+      fetchRecent: vi.fn(async (category: string) => {
+        if (category === "astro-ph") throw new Error("network down");
+        return recentHtml("2026-06-22", "2606.00001");
+      }),
+    };
+    const cache = new RecentDatesCache({
+      markupParser,
+      getSettings: () => settingsWithCategories(categories),
+      buildFetcher: () => fetcher,
+      logger: { debug: vi.fn(), warn: vi.fn() },
+      now: () => new Date("2026-06-23T01:00:00Z"),
+    });
+
+    await cache.refresh();
+    expect(cache.hasDate("2026-06-22")).toBe(true);
+
+    categories = ["astro-ph"];
+    const failed = await cache.refresh();
+    expect(failed.status).toBe("failed");
+    expect(failed.dates.size).toBe(0);
+    expect(cache.hasDate("2026-06-22")).toBe(false);
+  });
 });

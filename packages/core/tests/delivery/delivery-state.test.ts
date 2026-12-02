@@ -355,4 +355,176 @@ describe("delivery-state", () => {
     await expect(readDeliveryState(storage, DEFAULT_SETTINGS.output))
       .resolves.toMatchObject({ kind: "unreadable" });
   });
+
+  it("converges cleanly when .claims/ has an orphaned recipientIdentity after delivery-state.json reset without breaking deduplication", async () => {
+    const storage = sharedMemoryStorage();
+    const statePath = deliveryStatePath(DEFAULT_SETTINGS.output);
+
+    const first = await claimAutomaticDelivery(storage, DEFAULT_SETTINGS.output, {
+      date: "2026-08-10",
+      recipient: "old@example.com",
+      channel: EMAIL_DELIVERY_CHANNEL,
+      owner: "owner-old",
+      now: new Date("2026-08-10T00:00:00.000Z"),
+    });
+    if (first.kind !== "claimed") throw new Error("expected first claim");
+    await markAutomaticDeliveryAttemptStarted(
+      storage,
+      DEFAULT_SETTINGS.output,
+      first,
+      new Date("2026-08-10T00:00:01.000Z"),
+    );
+    await finalizeAutomaticDelivery(storage, DEFAULT_SETTINGS.output, {
+      ...first,
+      outcome: "delivered",
+      attempts: 1,
+      now: new Date("2026-08-10T00:00:02.000Z"),
+    });
+
+    // Reset/delete delivery-state.json while .claims/ remains intact, then switch recipient.
+    await storage.remove(statePath);
+
+    const switched = await claimAutomaticDelivery(storage, DEFAULT_SETTINGS.output, {
+      date: "2026-08-11",
+      recipient: "new@example.com",
+      channel: EMAIL_DELIVERY_CHANNEL,
+      owner: "owner-new",
+      now: new Date("2026-08-11T00:00:00.000Z"),
+    });
+    if (switched.kind !== "claimed") {
+      throw new Error(`expected switched claim to succeed, got ${JSON.stringify(switched)}`);
+    }
+    await markAutomaticDeliveryAttemptStarted(
+      storage,
+      DEFAULT_SETTINGS.output,
+      switched,
+      new Date("2026-08-11T00:00:01.000Z"),
+    );
+    await finalizeAutomaticDelivery(storage, DEFAULT_SETTINGS.output, {
+      ...switched,
+      outcome: "delivered",
+      attempts: 1,
+      now: new Date("2026-08-11T00:00:02.000Z"),
+    });
+
+    // Durable claims still block duplicate delivery for the original recipient + date.
+    const duplicateOld = await claimAutomaticDelivery(storage, DEFAULT_SETTINGS.output, {
+      date: "2026-08-10",
+      recipient: "old@example.com",
+      channel: EMAIL_DELIVERY_CHANNEL,
+      owner: "owner-old-dup",
+      now: new Date("2026-08-12T00:00:00.000Z"),
+    });
+    expect(duplicateOld).toEqual({ kind: "blocked", reason: "already_delivered" });
+
+    // Sending to old@example.com on a new date re-resolves both dates in delivery-state.json
+    // while keeping new@example.com's record intact.
+    const nextOld = await claimAutomaticDelivery(storage, DEFAULT_SETTINGS.output, {
+      date: "2026-08-12",
+      recipient: "old@example.com",
+      channel: EMAIL_DELIVERY_CHANNEL,
+      owner: "owner-old-next",
+      now: new Date("2026-08-12T00:00:00.000Z"),
+    });
+    expect(nextOld.kind).toBe("claimed");
+    const rebuilt = await readDeliveryState(storage, DEFAULT_SETTINGS.output);
+    if (rebuilt.kind !== "valid") throw new Error("expected valid rebuilt state");
+    expect(shouldSendEmail(rebuilt.state, "2026-08-10", "old@example.com")).toBe(false);
+    expect(shouldSendEmail(rebuilt.state, "2026-08-11", "new@example.com")).toBe(false);
+    expect(shouldSendEmail(rebuilt.state, "2026-08-12", "old@example.com")).toBe(false);
+  });
+
+  it("converges cleanly after recovered_before_provider_attempt followed by email.to change", async () => {
+    const base = sharedMemoryStorage();
+    let failStateWrite = true;
+    const statePath = deliveryStatePath(DEFAULT_SETTINGS.output);
+    const storage: StorageAdapter = {
+      ...base,
+      async writeTextAtomic(path, content, mode) {
+        if (failStateWrite && path === statePath) {
+          throw new Error("transient disk error");
+        }
+        await base.writeTextAtomic!(path, content, mode);
+      },
+    };
+
+    const failedClaim = await claimAutomaticDelivery(storage, DEFAULT_SETTINGS.output, {
+      date: "2026-08-10",
+      recipient: "typo@example.com",
+      channel: EMAIL_DELIVERY_CHANNEL,
+      owner: "owner-typo",
+      now: new Date("2026-08-10T00:00:00.000Z"),
+    });
+    expect(failedClaim).toEqual({
+      kind: "failed",
+      reason: "delivery_state_update_failed",
+    });
+
+    // Disk recovers and user updates email.to before retrying.
+    failStateWrite = false;
+    const fixedClaim = await claimAutomaticDelivery(storage, DEFAULT_SETTINGS.output, {
+      date: "2026-08-10",
+      recipient: "real@example.com",
+      channel: EMAIL_DELIVERY_CHANNEL,
+      owner: "owner-real",
+      now: new Date("2026-08-10T00:01:00.000Z"),
+    });
+    if (fixedClaim.kind !== "claimed") {
+      throw new Error(`expected fixed claim to succeed, got ${JSON.stringify(fixedClaim)}`);
+    }
+    await markAutomaticDeliveryAttemptStarted(
+      storage,
+      DEFAULT_SETTINGS.output,
+      fixedClaim,
+      new Date("2026-08-10T00:01:01.000Z"),
+    );
+    await finalizeAutomaticDelivery(storage, DEFAULT_SETTINGS.output, {
+      ...fixedClaim,
+      outcome: "delivered",
+      attempts: 1,
+      now: new Date("2026-08-10T00:01:02.000Z"),
+    });
+
+    const state = await readDeliveryState(storage, DEFAULT_SETTINGS.output);
+    if (state.kind !== "valid") throw new Error("expected valid state");
+    expect(shouldSendEmail(state.state, "2026-08-10", "real@example.com")).toBe(false);
+  });
+
+  it("still retries when a concurrent writer drops the caller's own recipient record", async () => {
+    const base = sharedMemoryStorage();
+    const statePath = deliveryStatePath(DEFAULT_SETTINGS.output);
+    let clobberedOnce = false;
+    const storage: StorageAdapter = {
+      ...base,
+      async writeTextAtomic(path, content, mode) {
+        if (!clobberedOnce && path === statePath) {
+          clobberedOnce = true;
+          // Simulate a concurrent host overwriting delivery-state.json with only its own record.
+          const concurrent = markDelivered(emptyDeliveryState(new Date("2026-08-10T00:00:00.000Z")), {
+            date: "2026-08-09",
+            recipient: "other@example.com",
+            attempts: 1,
+            now: new Date("2026-08-10T00:00:00.000Z"),
+          });
+          await base.writeTextAtomic!(path, `${JSON.stringify(concurrent, null, 2)}\n`, mode);
+          return;
+        }
+        await base.writeTextAtomic!(path, content, mode);
+      },
+    };
+
+    const claim = await claimAutomaticDelivery(storage, DEFAULT_SETTINGS.output, {
+      date: "2026-08-10",
+      recipient: "mine@example.com",
+      channel: EMAIL_DELIVERY_CHANNEL,
+      owner: "owner-mine",
+      now: new Date("2026-08-10T00:00:00.000Z"),
+    });
+    expect(claim.kind).toBe("claimed");
+    expect(clobberedOnce).toBe(true);
+    const state = await readDeliveryState(storage, DEFAULT_SETTINGS.output);
+    if (state.kind !== "valid") throw new Error("expected valid state");
+    expect(shouldSendEmail(state.state, "2026-08-10", "mine@example.com")).toBe(false);
+    expect(shouldSendEmail(state.state, "2026-08-09", "other@example.com")).toBe(false);
+  });
 });

@@ -1,5 +1,5 @@
 import type { RunOutcome, RunState, RunStateEntry, RunStatus } from "../settings/types";
-import type { StorageAdapter } from "../core/adapters";
+import type { StorageAdapter, StorageLock } from "../core/adapters";
 import type { OutputSettings } from "../settings/types";
 import { derivePaperInboxPaths } from "./paper-index";
 
@@ -86,6 +86,7 @@ export class StateStore {
     private readonly mutationQueueKey?: string,
     private readonly authoritativeLoadFn: StateLoadFn = loadFn,
     private readonly quarantineFn?: (path: string) => Promise<void>,
+    private readonly acquireLockFn?: () => Promise<StorageLock | null>,
   ) {}
 
   async load(): Promise<void> {
@@ -365,46 +366,52 @@ export class StateStore {
     discardDamaged = false,
   ): Promise<T> {
     return this.enqueueStateOperation(async () => {
-      const data = await this.loadForMutation(discardDamaged);
-      const durableState = cloneRunState(data.runState);
-      const candidate = cloneRunState(durableState);
-      const { result, persist } = await mutate(candidate);
-      if (!persist) {
-        this.state = durableState;
-        return result;
-      }
-
+      const lock = await this.acquireLockFn?.();
+      if (lock === null) throw new Error("run-state lock is unavailable");
       try {
-        await this.saveFn({ runState: candidate });
-      } catch (commitFailure) {
-        try {
-          const readback = await this.authoritativeLoadFn();
-          const durableReadback = cloneRunState(readback.runState);
-          if (runStatesEqual(durableReadback, candidate)) {
-            this.state = durableReadback;
-            return result;
-          }
-        } catch {
-          // The original save failure remains authoritative for this mutation.
+        const data = await this.loadForMutation(discardDamaged);
+        const durableState = cloneRunState(data.runState);
+        const candidate = cloneRunState(durableState);
+        const { result, persist } = await mutate(candidate);
+        if (!persist) {
+          this.state = durableState;
+          return result;
         }
-        this.state = durableState;
-        throw commitFailure;
-      }
 
-      let readback: { runState: RunState };
-      try {
-        readback = await this.authoritativeLoadFn();
-      } catch (confirmationFailure) {
-        this.state = durableState;
-        throw confirmationFailure;
+        try {
+          await this.saveFn({ runState: candidate });
+        } catch (commitFailure) {
+          try {
+            const readback = await this.authoritativeLoadFn();
+            const durableReadback = cloneRunState(readback.runState);
+            if (runStatesEqual(durableReadback, candidate)) {
+              this.state = durableReadback;
+              return result;
+            }
+          } catch {
+            // The original save failure remains authoritative for this mutation.
+          }
+          this.state = durableState;
+          throw commitFailure;
+        }
+
+        let readback: { runState: RunState };
+        try {
+          readback = await this.authoritativeLoadFn();
+        } catch (confirmationFailure) {
+          this.state = durableState;
+          throw confirmationFailure;
+        }
+        const durableReadback = cloneRunState(readback.runState);
+        if (!runStatesEqual(durableReadback, candidate)) {
+          this.state = durableState;
+          throw new Error("run-state persistence confirmation mismatch");
+        }
+        this.state = durableReadback;
+        return result;
+      } finally {
+        await lock?.release();
       }
-      const durableReadback = cloneRunState(readback.runState);
-      if (!runStatesEqual(durableReadback, candidate)) {
-        this.state = durableState;
-        throw new Error("run-state persistence confirmation mismatch");
-      }
-      this.state = durableReadback;
-      return result;
     });
   }
 
@@ -560,6 +567,9 @@ export function createStorageStateStore(
     paths.runStatePath,
     async () => loadAuthoritativeRunState(storage, paths.runStatePath),
     async (damagedPath) => quarantineRunStateFile(storage, damagedPath),
+    storage.acquireLock
+      ? () => storage.acquireLock!(`run-state:${paths.runStatePath}`, { wait: true })
+      : undefined,
   );
 }
 
@@ -587,18 +597,37 @@ async function quarantineRunStateFile(storage: StorageAdapter, path: string): Pr
 async function loadAuthoritativeRunState(
   storage: StorageAdapter,
   path: string,
+  allowMissingRetry = true,
 ): Promise<{ runState: RunState }> {
-  if (!(await storage.exists(path))) {
-    // A crash between the two renames of writeAtomic leaves only the backup.
-    // It is the last committed state, so mutations must build on it; an
-    // unusable backup fails closed instead of silently starting from nothing.
-    const backupPath = `${path}.bak`;
-    if (await storage.exists(backupPath)) {
-      return parseAuthoritativeRunState(await storage.readText(backupPath), backupPath);
+  const backupPath = `${path}.bak`;
+  if (await storage.exists(path)) {
+    try {
+      return parseAuthoritativeRunState(await storage.readText(path), path);
+    } catch (error) {
+      if (isMissingPathError(error)) {
+        if (allowMissingRetry) {
+          return loadAuthoritativeRunState(storage, path, false);
+        }
+      } else {
+        throw error;
+      }
     }
-    return { runState: {} };
   }
-  return parseAuthoritativeRunState(await storage.readText(path), path);
+  // A crash between the two renames of writeAtomic (or a concurrent fallback
+  // swap) leaves only the backup. It is the last committed state, so mutations
+  // must build on it; an unusable backup fails closed instead of silently
+  // starting from nothing.
+  if (await storage.exists(backupPath)) {
+    try {
+      return parseAuthoritativeRunState(await storage.readText(backupPath), backupPath);
+    } catch (error) {
+      if (isMissingPathError(error) && allowMissingRetry) {
+        return loadAuthoritativeRunState(storage, path, false);
+      }
+      throw error;
+    }
+  }
+  return { runState: {} };
 }
 
 function parseAuthoritativeRunState(raw: string, path: string): { runState: RunState } {
@@ -825,25 +854,49 @@ async function writeAtomic(
   path: string,
   value: unknown,
 ): Promise<void> {
-  const tmp = `${path}.tmp`;
+  const suffix = crypto.randomUUID().replace(/-/g, "");
+  const tmp = `${path}.tmp-${suffix}`;
   const bak = `${path}.bak`;
   const content = `${JSON.stringify(value, null, 2)}\n`;
-  if (await storage.exists(tmp)) await storage.remove(tmp);
-  await storage.writeText(tmp, content);
-  if (!(await storage.exists(path))) {
-    await storage.rename(tmp, path);
-    return;
-  }
-
-  if (await storage.exists(bak)) await storage.remove(bak);
-  await storage.rename(path, bak);
   try {
-    await storage.rename(tmp, path);
-    await storage.remove(bak);
-  } catch (e) {
-    if (await storage.exists(bak)) await storage.rename(bak, path);
-    throw e;
+    await storage.writeText(tmp, content);
+    try {
+      await storage.rename(tmp, path);
+      return;
+    } catch (error) {
+      if (!isDestinationExistsError(error)) throw error;
+    }
+
+    if (await storage.exists(bak)) await storage.remove(bak);
+    await storage.rename(path, bak);
+    try {
+      await storage.rename(tmp, path);
+      await storage.remove(bak);
+    } catch (e) {
+      if (await storage.exists(bak)) await storage.rename(bak, path);
+      throw e;
+    }
+  } finally {
+    if (await storage.exists(tmp).catch(() => false)) {
+      await storage.remove(tmp).catch(() => undefined);
+    }
   }
+}
+
+function isMissingPathError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === "ENOENT") return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /\bENOENT\b|no such file/i.test(message);
+}
+
+function isDestinationExistsError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === "EEXIST") return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /\bEEXIST\b|already exists/i.test(message);
 }
 
 function isRunOutcome(value: unknown): value is RunOutcome {

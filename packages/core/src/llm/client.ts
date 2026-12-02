@@ -239,8 +239,7 @@ export function buildChatCompletionsUrl(baseUrl: string): string {
 }
 
 function usesNativeAnthropic(settings: Pick<LlmSettings, "provider" | "baseUrl">): boolean {
-  if (settings.provider !== "anthropic") return false;
-  try { return new URL(settings.baseUrl).hostname === "api.anthropic.com"; }
+  try { return new URL(settings.baseUrl).hostname.toLowerCase() === "api.anthropic.com"; }
   catch { return false; }
 }
 
@@ -723,7 +722,7 @@ function generationParameters(
   // Anthropic-only fields nor Anthropic defaults.
   const nativeAnthropic = usesNativeAnthropic(settings);
   if (maxCompletionTokens !== undefined) {
-    params[settings.provider === "openai" ? "max_completion_tokens" : "max_tokens"] = maxCompletionTokens;
+    params[!nativeAnthropic && settings.provider === "openai" ? "max_completion_tokens" : "max_tokens"] = maxCompletionTokens;
   } else if (nativeAnthropic) {
     params.max_tokens = settings.thinkingMode
       ? ANTHROPIC_THINKING_MAX_TOKENS

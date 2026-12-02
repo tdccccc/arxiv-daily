@@ -659,7 +659,10 @@ export class PaperIndexStore {
     );
   }
 
-  private async readIndexDocument(path: string): Promise<PaperIndexReadResult> {
+  private async readIndexDocument(
+    path: string,
+    allowMissingRetry = true,
+  ): Promise<PaperIndexReadResult> {
     let exists: boolean;
     try {
       exists = await this.storage.exists(path);
@@ -672,6 +675,12 @@ export class PaperIndexStore {
     try {
       raw = await this.storage.readText(path);
     } catch (error) {
+      if (isMissingPathError(error)) {
+        if (allowMissingRetry) {
+          return this.readIndexDocument(path, false);
+        }
+        return { kind: "missing" };
+      }
       return { kind: "unreadable", error };
     }
     try {
@@ -772,9 +781,8 @@ export class PaperIndexStore {
         await this.publishBackup(backup, backupTmp, primaryRead.raw);
       }
 
-      await this.removeIfExists(primary);
       try {
-        await this.storage.rename(primaryTmp, primary);
+        await this.renameReplacing(primaryTmp, primary);
       } catch (error) {
         await this.restorePrimaryBestEffort(primaryTmp, primary, recovery);
         throw error;
@@ -794,9 +802,8 @@ export class PaperIndexStore {
     const existing = await this.readIndexDocument(backup);
     if (existing.kind === "unreadable") throw existing.error;
     const recovery = existing.kind === "valid" ? existing.raw : null;
-    await this.removeIfExists(backup);
     try {
-      await this.storage.rename(backupTmp, backup);
+      await this.renameReplacing(backupTmp, backup);
     } catch (error) {
       if (recovery !== null) {
         await this.removeIfExists(backupTmp);
@@ -815,10 +822,25 @@ export class PaperIndexStore {
       await this.removeIfExists(primaryTmp);
       if (recovery === null) return;
       await this.writePrivateText(primaryTmp, recovery);
-      await this.storage.rename(primaryTmp, primary);
+      await this.renameReplacing(primaryTmp, primary);
     } catch {
       // Preserve the primary promotion error. Existing backup/legacy recovery
       // remains available when rollback cleanup or restoration also fails.
+    }
+  }
+
+  /**
+   * Prefer an atomic overwrite rename without pre-unlinking `to` so concurrent
+   * readers never observe a missing-file window. Fall back to unlink-then-rename
+   * only when the storage adapter rejects overwriting an existing target.
+   */
+  private async renameReplacing(from: string, to: string): Promise<void> {
+    try {
+      await this.storage.rename(from, to);
+    } catch (error) {
+      if (!isDestinationExistsError(error)) throw error;
+      await this.removeIfExists(to);
+      await this.storage.rename(from, to);
     }
   }
 
@@ -860,6 +882,22 @@ interface SelectedPaperIndex {
   raw: string;
   document: unknown;
   inbox: PaperInbox;
+}
+
+function isMissingPathError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === "ENOENT") return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /\bENOENT\b|no such file/i.test(message);
+}
+
+function isDestinationExistsError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === "EEXIST") return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /\bEEXIST\b|already exists/i.test(message);
 }
 
 function enqueuePathMutation<T>(

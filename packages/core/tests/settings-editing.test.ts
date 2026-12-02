@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_SETTINGS } from "../src/settings/defaults";
 import { normalizeSettingsEdits } from "../src/settings/editing";
+import { inferLlmProviderFromBaseUrl } from "../src/settings/providers";
 const fresh = () => structuredClone(DEFAULT_SETTINGS);
 describe("shared settings editing", () => {
   it("normalizes an isolated clone while preserving unrelated legacy domains", () => {
@@ -93,5 +94,55 @@ describe("shared settings editing", () => {
     expect(() => normalizeSettingsEdits(input, ["pdfParserSidecar.parseUrl"])).toThrow();
     input.pdfParserSidecar.enabled = false;
     expect(() => normalizeSettingsEdits(input, ["pdfParserSidecar.enabled"])).not.toThrow();
+  });
+
+  describe("LLM provider inference from llm.baseUrl", () => {
+    it.each([
+      ["https://api.anthropic.com/v1", "anthropic"],
+      ["https://API.ANTHROPIC.COM/v1", "anthropic"],
+      ["https://api.openai.com/v1", "openai"],
+      ["https://api.deepseek.com/v1", "deepseek"],
+      ["https://open.bigmodel.cn/api/paas/v4", "zhipu"],
+      ["https://proxy.example.com/v1", "custom"],
+      ["https://api.anthropic.com.evil.example/v1", "custom"],
+      ["", "custom"],
+    ])("infers %j -> %s", (baseUrl, expectedProvider) => {
+      expect(inferLlmProviderFromBaseUrl(baseUrl)).toBe(expectedProvider);
+    });
+
+    it("updates stale provider when llm.baseUrl changes to a known host or resets to custom on third-party URLs", () => {
+      const toAnthropic = fresh();
+      toAnthropic.llm.provider = "deepseek";
+      toAnthropic.llm.baseUrl = "https://api.anthropic.com/v1";
+      expect(normalizeSettingsEdits(toAnthropic, ["llm.baseUrl"]).llm.provider).toBe("anthropic");
+
+      const toOpenAi = fresh();
+      toOpenAi.llm.provider = "anthropic";
+      toOpenAi.llm.baseUrl = "https://api.openai.com/v1";
+      expect(normalizeSettingsEdits(toOpenAi, ["llm.baseUrl"]).llm.provider).toBe("openai");
+
+      const toZhipu = fresh();
+      toZhipu.llm.provider = "openai";
+      toZhipu.llm.baseUrl = "https://open.bigmodel.cn/api/paas/v4";
+      expect(normalizeSettingsEdits(toZhipu, ["llm.baseUrl"]).llm.provider).toBe("zhipu");
+
+      const toCustom = fresh();
+      toCustom.llm.provider = "openai";
+      toCustom.llm.baseUrl = "https://gateway.example.com/v1";
+      expect(normalizeSettingsEdits(toCustom, ["llm.baseUrl"]).llm.provider).toBe("custom");
+    });
+
+    it("preserves provider when only non-baseUrl llm fields change or llm.provider is explicitly changed", () => {
+      const modelOnly = fresh();
+      modelOnly.llm.provider = "openai";
+      modelOnly.llm.baseUrl = "https://gateway.example.com/v1";
+      modelOnly.llm.model = "gpt-5.4";
+      expect(normalizeSettingsEdits(modelOnly, ["llm.model"]).llm.provider).toBe("openai");
+
+      const explicitProvider = fresh();
+      explicitProvider.llm.provider = "openai";
+      explicitProvider.llm.baseUrl = "https://gateway.example.com/v1";
+      expect(normalizeSettingsEdits(explicitProvider, ["llm.baseUrl", "llm.provider"]).llm.provider).toBe("openai");
+    });
   });
 });

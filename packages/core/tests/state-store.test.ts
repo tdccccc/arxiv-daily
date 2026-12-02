@@ -825,7 +825,7 @@ describe("StateStore", () => {
       ...storage,
       async rename(from: string, to: string) {
         if (
-          from === "arxiv-daily/.index/run-state.json.tmp" &&
+          from.startsWith("arxiv-daily/.index/run-state.json.tmp-") &&
           to === "arxiv-daily/.index/run-state.json"
         ) {
           files[to] = "{corrupt-after-write";
@@ -1159,7 +1159,10 @@ describe("StateStore", () => {
     const flakyStorage = {
       ...storage,
       async rename(from: string, to: string) {
-        if (from.endsWith(".tmp") && to.endsWith("run-state.json")) {
+        if (from.includes(".tmp-") && to.endsWith("run-state.json")) {
+          if (to in files) {
+            throw Object.assign(new Error("EEXIST: file already exists"), { code: "EEXIST" });
+          }
           throw new Error("crash before tmp promote");
         }
         await storage.rename(from, to);
@@ -1341,6 +1344,162 @@ describe("StateStore", () => {
       const blocked = createStorageStateStore(denied, DEFAULT_SETTINGS.output, { warn: vi.fn() });
       await blocked.load();
       expect(blocked.damage()).toBeUndefined();
+    });
+  });
+
+  describe("cross-process locking and unique temp writes", () => {
+    it("uses unique per-write .tmp-<uuid> filenames and cleans up on failure", async () => {
+      const { files, storage } = makeStorage();
+      const writtenTmps: string[] = [];
+      let failThirdWrite = false;
+      const tracking: StorageAdapter = {
+        ...storage,
+        async writeText(path, content) {
+          if (path.includes(".tmp-")) writtenTmps.push(path);
+          await storage.writeText(path, content);
+        },
+        async rename(from, to) {
+          if (failThirdWrite && from.includes(".tmp-")) {
+            throw new Error("disk full");
+          }
+          await storage.rename(from, to);
+        },
+      };
+      const store = createStorageStateStore(tracking, DEFAULT_SETTINGS.output);
+
+      await store.setRunning("2026-08-01");
+      await store.setCompleted("2026-08-01", 3);
+      failThirdWrite = true;
+      await expect(store.setRunning("2026-08-02")).rejects.toThrow("disk full");
+
+      expect(writtenTmps).toHaveLength(3);
+      expect(new Set(writtenTmps).size).toBe(3);
+      for (const tmp of writtenTmps) {
+        expect(tmp).toMatch(/^arxiv-daily\/\.index\/run-state\.json\.tmp-[0-9a-f]+$/);
+        expect(files[tmp]).toBeUndefined();
+      }
+    });
+
+    it("serializes mutations across separate stores with storage.acquireLock and releases on failure", async () => {
+      const { files, storage } = makeStorage();
+      let held = false;
+      const waiters: Array<() => void> = [];
+      const lockKeys: Array<{ key: string; options: unknown }> = [];
+      const acquireLock: StorageAdapter["acquireLock"] = async (key, options) => {
+        lockKeys.push({ key, options });
+        while (held) {
+          await new Promise<void>((resolve) => waiters.push(resolve));
+        }
+        held = true;
+        return {
+          async release() {
+            held = false;
+            waiters.shift()?.();
+          },
+        };
+      };
+
+      let releaseFirstWrite!: () => void;
+      const firstWritePaused = new Promise<void>((resolve) => {
+        releaseFirstWrite = resolve;
+      });
+      let firstWriteEntered!: () => void;
+      const waitFirstWriteEntered = new Promise<void>((resolve) => {
+        firstWriteEntered = resolve;
+      });
+      let writes = 0;
+
+      // Two independent storage wrappers mimicking two processes on the same vault.
+      const procA: StorageAdapter = {
+        ...storage,
+        acquireLock,
+        async writeText(path, content) {
+          writes += 1;
+          if (writes === 1) {
+            firstWriteEntered();
+            await firstWritePaused;
+          }
+          await storage.writeText(path, content);
+        },
+      };
+      const procB: StorageAdapter = {
+        ...storage,
+        acquireLock,
+      };
+      // Use distinct queue keys via separate output objects? Same path shares in-process queue,
+      // so test both lock contract and cross-process release cleanly.
+      const storeA = new StateStore(
+        async () => ({ runState: files["arxiv-daily/.index/run-state.json"] ? JSON.parse(files["arxiv-daily/.index/run-state.json"]).runState : {} }),
+        async ({ runState }) => {
+          await procA.writeText("arxiv-daily/.index/run-state.json", JSON.stringify({ schemaVersion: 1, runState }));
+        },
+        "proc-a",
+        undefined,
+        undefined,
+        () => acquireLock("run-state:arxiv-daily/.index/run-state.json", { wait: true }),
+      );
+      const storeB = new StateStore(
+        async () => ({ runState: files["arxiv-daily/.index/run-state.json"] ? JSON.parse(files["arxiv-daily/.index/run-state.json"]).runState : {} }),
+        async ({ runState }) => {
+          await procB.writeText("arxiv-daily/.index/run-state.json", JSON.stringify({ schemaVersion: 1, runState }));
+        },
+        "proc-b",
+        undefined,
+        undefined,
+        () => acquireLock("run-state:arxiv-daily/.index/run-state.json", { wait: true }),
+      );
+
+      const pA = storeA.setCompleted("2026-08-10", 2);
+      await waitFirstWriteEntered;
+      const pB = storeB.setCompleted("2026-08-11", 4);
+      releaseFirstWrite();
+      await Promise.all([pA, pB]);
+
+      const persisted = JSON.parse(files["arxiv-daily/.index/run-state.json"]!).runState;
+      expect(persisted["2026-08-10"]?.papersWritten).toBe(2);
+      expect(persisted["2026-08-11"]?.papersWritten).toBe(4);
+      expect(held).toBe(false);
+
+      // Verify createStorageStateStore wires run-state:<path> with { wait: true } and fails closed when unavailable.
+      const wired = createStorageStateStore({ ...storage, acquireLock }, DEFAULT_SETTINGS.output);
+      await wired.setSkipped("2026-08-12", "holiday");
+      expect(lockKeys.at(-1)).toEqual({
+        key: "run-state:arxiv-daily/.index/run-state.json",
+        options: { wait: true },
+      });
+
+      const lockedOut = createStorageStateStore(
+        { ...storage, acquireLock: async () => null },
+        DEFAULT_SETTINGS.output,
+      );
+      await expect(lockedOut.setSkipped("2026-08-13", "holiday")).rejects.toThrow(/lock/i);
+      expect(JSON.parse(files["arxiv-daily/.index/run-state.json"]!).runState["2026-08-13"]).toBeUndefined();
+    });
+
+    it("falls back to backup when authoritative read encounters ENOENT after exists()", async () => {
+      const primary = "arxiv-daily/.index/run-state.json";
+      const { files, storage } = makeStorage({
+        [primary]: JSON.stringify({ schemaVersion: 1, runState: { old: { status: "completed", lastAttempt: 1, attempts: 1 } } }),
+        [`${primary}.bak`]: JSON.stringify({ schemaVersion: 1, runState: { old: { status: "completed", lastAttempt: 1, attempts: 1 } } }),
+      });
+      let failOnce = true;
+      const racing: StorageAdapter = {
+        ...storage,
+        async readText(path) {
+          if (failOnce && path === primary && primary in files) {
+            failOnce = false;
+            delete files[primary];
+            throw Object.assign(new Error(`ENOENT: no such file '${path}'`), { code: "ENOENT" });
+          }
+          return storage.readText(path);
+        },
+      };
+      const store = createStorageStateStore(racing, DEFAULT_SETTINGS.output);
+
+      await store.setRunning("2026-08-15");
+
+      expect(store.get("old").status).toBe("completed");
+      expect(store.get("2026-08-15").status).toBe("running");
     });
   });
 });

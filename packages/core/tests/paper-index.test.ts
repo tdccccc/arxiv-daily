@@ -1532,3 +1532,104 @@ describe("paper index files written while daily personal novelty existed", () =>
     expect(files["arxiv-daily/.index/papers.json"]).not.toContain("noveltyByReport");
   });
 });
+
+describe("PaperIndexStore concurrent read/write resilience", () => {
+  it("replaces primary and backup via atomic overwrite rename without pre-unlinking primary", async () => {
+    const primaryPath = "arxiv-daily/.index/papers.json";
+    const backupPath = `${primaryPath}.bak`;
+    const base = makeStorage({
+      [primaryPath]: paperIndexJson("2606.20001", "Initial paper"),
+      [backupPath]: paperIndexJson("2606.20000", "Older backup"),
+    });
+    const removedPaths: string[] = [];
+    const storage: StorageAdapter = {
+      ...base.storage,
+      async remove(path) {
+        removedPaths.push(path);
+        await base.storage.remove(path);
+      },
+    };
+    const store = new PaperIndexStore(storage, DEFAULT_SETTINGS.output);
+
+    await store.setStatus("2606.20001", "saved");
+
+    expect(removedPaths).not.toContain(primaryPath);
+    expect(removedPaths).not.toContain(backupPath);
+    expect((await store.get("2606.20001"))?.status).toBe("saved");
+    expect(JSON.parse(base.files[backupPath]).papers["arxiv:2606.20001"].status).toBe("inbox");
+  });
+
+  it("falls back to unlink-then-rename when the adapter rejects overwriting an existing destination", async () => {
+    const primaryPath = "arxiv-daily/.index/papers.json";
+    const backupPath = `${primaryPath}.bak`;
+    const base = makeStorage({
+      [primaryPath]: paperIndexJson("2606.20002", "Before fallback"),
+      [backupPath]: paperIndexJson("2606.20000", "Older backup"),
+    });
+    const storage: StorageAdapter = {
+      ...base.storage,
+      async rename(from, to) {
+        if (to in base.files) {
+          throw new Error("Destination file already exists!");
+        }
+        await base.storage.rename(from, to);
+      },
+    };
+    const store = new PaperIndexStore(storage, DEFAULT_SETTINGS.output);
+
+    await store.setStatus("2606.20002", "saved");
+
+    expect((await store.get("2606.20002"))?.status).toBe("saved");
+    expect(JSON.parse(base.files[backupPath]).papers["arxiv:2606.20002"].status).toBe("inbox");
+  });
+
+  it("retries or falls back to backup when readText hits ENOENT after exists() during a concurrent write", async () => {
+    const primaryPath = "arxiv-daily/.index/papers.json";
+    const backupPath = `${primaryPath}.bak`;
+
+    // Case 1: ENOENT once, then primary is back on retry -> reads primary cleanly.
+    const transient = makeStorage({
+      [primaryPath]: paperIndexJson("2606.20003", "Fresh primary"),
+      [backupPath]: paperIndexJson("2606.20003", "Older backup"),
+    });
+    let failOnce = true;
+    const transientStore = new PaperIndexStore({
+      ...transient.storage,
+      async readText(path) {
+        if (failOnce && path === primaryPath) {
+          failOnce = false;
+          throw Object.assign(new Error(`ENOENT: no such file or directory, open '${path}'`), {
+            code: "ENOENT",
+          });
+        }
+        return transient.storage.readText(path);
+      },
+    }, DEFAULT_SETTINGS.output);
+
+    const retried = await transientStore.inspect();
+    expect(retried.recoveredFromBackup).toBe(false);
+    expect(retried.inbox.papers["arxiv:2606.20003"]?.title).toBe("Fresh primary");
+
+    // Case 2: Primary vanishes between exists() and readText() and stays absent -> falls back to .bak.
+    const vanished = makeStorage({
+      [primaryPath]: paperIndexJson("2606.20004", "Vanishing primary"),
+      [backupPath]: paperIndexJson("2606.20004", "Backup copy"),
+    });
+    const vanishedStore = new PaperIndexStore({
+      ...vanished.storage,
+      async readText(path) {
+        if (path === primaryPath) {
+          delete vanished.files[primaryPath];
+          throw Object.assign(new Error(`ENOENT: no such file or directory, open '${path}'`), {
+            code: "ENOENT",
+          });
+        }
+        return vanished.storage.readText(path);
+      },
+    }, DEFAULT_SETTINGS.output);
+
+    const recovered = await vanishedStore.inspect();
+    expect(recovered.recoveredFromBackup).toBe(true);
+    expect(recovered.inbox.papers["arxiv:2606.20004"]?.title).toBe("Backup copy");
+  });
+});

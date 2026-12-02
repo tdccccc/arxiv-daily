@@ -924,6 +924,83 @@ describe("SchedulerService", () => {
     expect(results[0].date).toBe("2026-05-12");
   });
 
+  it("runAllPending does not silently skip past lookback dates when recentDates.refresh() fails", async () => {
+    const store = makeStore();
+    await store.load();
+    await store.setRunning("2026-05-12");
+    await store.setCompleted("2026-05-12", 2);
+    const runForDate = vi
+      .fn()
+      .mockResolvedValue({ kind: "completed", papersWritten: 1 });
+    const recentDates = {
+      refresh: vi.fn(async () => ({
+        status: "failed" as const,
+        dates: new Set<string>(),
+        refreshedAt: Date.parse("2026-05-12T05:00:00Z"),
+        error: "arXiv /recent unavailable",
+      })),
+      hasDate: vi.fn(() => false),
+    };
+    const svc = new SchedulerService({
+      getSettings: () => ({
+        ...DEFAULT_SETTINGS,
+        schedule: { ...DEFAULT_SETTINGS.schedule },
+      }),
+      store,
+      lock: new RunLock(),
+      runForDate,
+      logger: new Logger("error"),
+      now: () => new Date("2026-05-12T05:00:00Z"),
+      recentDates,
+    });
+
+    const results = await svc.runAllPending();
+
+    expect(recentDates.refresh).toHaveBeenCalledTimes(1);
+    expect(recentDates.hasDate).not.toHaveBeenCalled();
+    expect(results.map((r) => r.date)).toEqual([
+      "2026-05-11",
+      "2026-05-10",
+      "2026-05-09",
+      "2026-05-08",
+    ]);
+  });
+
+  it("runAllPending still skips unannounced past dates when recentDates.refresh() succeeds", async () => {
+    const store = makeStore();
+    await store.load();
+    await store.setRunning("2026-05-12");
+    await store.setCompleted("2026-05-12", 2);
+    const runForDate = vi
+      .fn()
+      .mockResolvedValue({ kind: "completed", papersWritten: 1 });
+    const announced = new Set(["2026-05-11", "2026-05-08"]);
+    const recentDates = {
+      refresh: vi.fn(async () => ({
+        status: "ready" as const,
+        dates: announced,
+        refreshedAt: Date.parse("2026-05-12T05:00:00Z"),
+      })),
+      hasDate: vi.fn((date: string) => announced.has(date)),
+    };
+    const svc = new SchedulerService({
+      getSettings: () => ({
+        ...DEFAULT_SETTINGS,
+        schedule: { ...DEFAULT_SETTINGS.schedule },
+      }),
+      store,
+      lock: new RunLock(),
+      runForDate,
+      logger: new Logger("error"),
+      now: () => new Date("2026-05-12T05:00:00Z"),
+      recentDates,
+    });
+
+    const results = await svc.runAllPending();
+
+    expect(results.map((r) => r.date)).toEqual(["2026-05-11", "2026-05-08"]);
+  });
+
   it("retryFailedInLookback reruns failed dates only", async () => {
     const store = makeStore();
     await store.load();

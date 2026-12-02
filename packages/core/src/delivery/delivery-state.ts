@@ -717,6 +717,8 @@ async function rebuildDeliveryStateFromClaims(
   if (!storage.list) throw new Error("storage cannot enumerate delivery claims");
   const statePath = deliveryStatePath(output, (p) => storage.normalizePath(p));
   const dir = claimDirectory(storage, output);
+  const effectiveRecipientHint =
+    recipientHint?.trim() || expectedClaim?.recipient?.trim();
 
   for (let attempt = 0; attempt < STATE_REBUILD_ATTEMPTS; attempt += 1) {
     const read = await readDeliveryState(storage, output);
@@ -729,7 +731,7 @@ async function rebuildDeliveryStateFromClaims(
       read.state,
       latest,
       now,
-      recipientHint,
+      effectiveRecipientHint,
     );
     const parent = parentDir(statePath);
     if (parent) await ensureDirDeep(storage, parent);
@@ -740,7 +742,7 @@ async function rebuildDeliveryStateFromClaims(
     const afterObserved = await readLatestGenerations(storage, dir);
     const afterLatest = afterObserved.filter(isRecordable);
     if (expectedClaim) assertClaimGenerationVisible(afterLatest, expectedClaim);
-    if (await claimRecordsMatch(afterRead.state, afterLatest)) {
+    if (await claimRecordsMatch(afterRead.state, afterLatest, effectiveRecipientHint)) {
       return afterObserved.flatMap(damagedFileNames);
     }
   }
@@ -839,11 +841,17 @@ function putClaimRecord(
 async function claimRecordsMatch(
   state: DeliveryStateFile,
   latest: RecordableGeneration[],
+  recipientHint?: string,
 ): Promise<boolean> {
-  const recipients = await recipientsByIdentity(state);
+  const recipients = await recipientsByIdentity(state, recipientHint);
   for (const generation of latest) {
     const recipient = recipients.get(generation.claim.recipientIdentity);
-    if (!recipient) return false;
+    // Durable claims store only a one-way SHA-256 recipientIdentity, never the
+    // plaintext email. An orphaned claim whose address is absent from main
+    // state and does not match the caller's recipientHint cannot be projected
+    // into v1 delivery-state.json; skip it so it cannot deadlock convergence
+    // while keeping its .claims/ files intact for deduplication.
+    if (!recipient) continue;
     const matches = Object.values(state.records).filter(
       (record) =>
         record.date === generation.claim.date &&
