@@ -1,5 +1,6 @@
 import { DEFAULT_SETTINGS, getBusinessSetting, normalizeSettingsEdits, type PluginSettings } from '@arxiv-daily/core';
 import type { CliRuntimeConfig } from '../config';
+import { canonicalLlmBaseUrl, inferLlmProviderFromBaseUrl } from './llm-provider';
 
 // Matches the permissive `!topic || typeof topic !== 'object'` guard this
 // replaced: truthy and `typeof === 'object'`, arrays included (same as the
@@ -44,6 +45,12 @@ export function patchWorkbenchBusinessSettings(document: Record<string,unknown>,
   target[field]=value;
  }
  for(const [source,key] of Object.entries(flat))if(Object.hasOwn(input,source))assign(key,input[source]);
+ if(Object.hasOwn(input,'baseUrl') && typeof candidate.llm.baseUrl==='string') {
+  const inferred=inferLlmProviderFromBaseUrl(candidate.llm.baseUrl);
+  const providerExplicitlyChanged=Object.hasOwn(input,'provider') && input.provider!==before.llm.provider;
+  if(inferred) assign('llm.provider',inferred);
+  else if(!providerExplicitlyChanged && candidate.llm.baseUrl.trim() && canonicalLlmBaseUrl(candidate.llm.baseUrl)!==canonicalLlmBaseUrl(before.llm.baseUrl)) assign('llm.provider','custom');
+ }
  if(Object.hasOwn(input,'reasoningEffort')) {
   const value=input.reasoningEffort;
   if(typeof value!=='string'||!Object.hasOwn(getBusinessSetting('reasoningEffort',{reasoningEffort:before.llm.reasoningEffort}).options!,value))throw new Error('Invalid reasoning effort');

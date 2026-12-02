@@ -35,6 +35,19 @@ describe("settings actions", () => {
   expect(request.mock.calls[0]![0]).toMatchObject({url:"https://model.test/v1/models",method:"GET"});
   for(const body of [null,[],{action:"nope"},{action:"models",apiKey:"other"},{action:"library-connect",path:5}]) await expect(performSettingsAction(config,body,io,signal(),{http:{request}})).rejects.toThrow();
  });
+ it("lists Anthropic models with x-api-key even when the config previously stored a stale provider", async () => {
+  const {config} = await fixture();
+  config.settings.llm.baseUrl = "https://api.anthropic.com/v1";
+  config.settings.llm.provider = "deepseek";
+  const request = vi.fn(async () => ({status:200,bodyText:JSON.stringify({data:[{id:"claude-sonnet-4-6"}]}),headers:{}}));
+  const result = await performSettingsAction(config,{action:"models"},io,signal(),{http:{request}});
+  expect(result.models).toEqual(["claude-sonnet-4-6"]);
+  const call = request.mock.calls[0]![0] as { url: string; headers?: Record<string, string> };
+  expect(call.url).toBe("https://api.anthropic.com/v1/models");
+  expect(call.headers?.["x-api-key"]).toBe("secret-api-key");
+  expect(call.headers?.["anthropic-version"]).toBeTruthy();
+  expect(call.headers?.["Authorization"]).toBeUndefined();
+ });
  it("stops a build on failure and refuses already-cancelled actions", async () => {
   const {config,libraryPath} = await fixture(); const connected = await performSettingsAction(config,{action:"library-connect",path:libraryPath},io,signal());
   const runLibrary = vi.fn(async () => 1);

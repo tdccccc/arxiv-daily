@@ -6,6 +6,7 @@ import { authorizeCliLibrary, connectCliLibrary, revokeCliLibrary, inspectCliLib
 import { runCliLibrary, type CliLibraryOptions } from "../library-cmd";
 import { buildCliRuntime } from "../runtime";
 import { emailTest, emailVerifyStart } from "../email-cmd";
+import { inferLlmProviderFromBaseUrl } from "./llm-provider";
 
 export interface SettingsActionOptions {
   http?: HttpClient;
@@ -28,7 +29,11 @@ export async function performSettingsAction(config: CliRuntimeConfig, body: unkn
   try {
     if (request.action === "models") {
       const logger = new Logger(config.settings.advanced.logLevel);
-      const client = new LlmClient(config.settings.llm, logger, http);
+      const inferredProvider = inferLlmProviderFromBaseUrl(config.settings.llm.baseUrl);
+      const llmSettings = inferredProvider && inferredProvider !== config.settings.llm.provider
+        ? { ...config.settings.llm, provider: inferredProvider }
+        : config.settings.llm;
+      const client = new LlmClient(llmSettings, logger, http);
       logger.setSensitiveValues(secrets);
       const models = await client.fetchModels();
       signal.throwIfAborted();

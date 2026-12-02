@@ -165,3 +165,42 @@ it('preserves an existing custom reasoning effort when unrelated settings are sa
  const next=await saveWorkbenchSettings(configPath,{revision:view.revision,values:{...view.values,model:'new-model'}});
  expect(next.settings.llm.reasoningEffort).toBe('vendor-effort');
 });
+
+it.each([
+ ['https://api.anthropic.com/v1', 'anthropic'],
+ ['https://api.openai.com/v1', 'openai'],
+ ['https://api.deepseek.com/v1', 'deepseek'],
+ ['https://open.bigmodel.cn/api/paas/v4', 'zhipu'],
+] as const)('infers %s as provider %s when saving settings with a stale provider', async (baseUrl, expectedProvider) => {
+ const {configPath,values}=await fixture();
+ const saved=await saveWorkbenchSettings(configPath,{revision:null,values:{...values,baseUrl,provider:'deepseek'}});
+ expect(saved.settings.llm.provider).toBe(expectedProvider);
+ expect((await readWorkbenchSettings(configPath)).values.provider).toBe(expectedProvider);
+});
+
+it('switches provider to custom when baseUrl changes to an unrecognized host, while preserving provider on unchanged custom hosts', async () => {
+ const {configPath,values}=await fixture();
+ await saveWorkbenchSettings(configPath,{revision:null,values:{...values,baseUrl:'https://api.anthropic.com/v1',provider:'anthropic'}});
+ let view=await readWorkbenchSettings(configPath);
+ const switched=await saveWorkbenchSettings(configPath,{revision:view.revision,values:{...view.values,baseUrl:'https://gateway.example/v1',provider:'anthropic'}});
+ expect(switched.settings.llm.provider).toBe('custom');
+ const doc=parse(await fs.readFile(configPath,'utf8'));
+ (doc.llm as Record<string,unknown>).provider='openai';
+ (doc.llm as Record<string,unknown>).base_url='https://gateway.example';
+ await fs.writeFile(configPath,stringify(doc));
+ view=await readWorkbenchSettings(configPath);
+ expect(view.values.provider).toBe('openai');
+ const updated=await saveWorkbenchSettings(configPath,{revision:view.revision,values:{...view.values,model:'updated-model'}});
+ expect(updated.settings.llm.provider).toBe('openai');
+});
+
+it('projects the inferred provider when reading an existing config with stale provider for Anthropic', async () => {
+ const {configPath,values}=await fixture();
+ await saveWorkbenchSettings(configPath,{revision:null,values});
+ const doc=parse(await fs.readFile(configPath,'utf8'));
+ (doc.llm as Record<string,unknown>).base_url='https://api.anthropic.com/v1';
+ (doc.llm as Record<string,unknown>).provider='deepseek';
+ await fs.writeFile(configPath,stringify(doc));
+ const view=await readWorkbenchSettings(configPath);
+ expect(view.values.provider).toBe('anthropic');
+});

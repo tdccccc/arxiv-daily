@@ -3,17 +3,17 @@ import { markdownBody, markdownInline } from "./markdown-dom";
 import { generationFooter } from "./generation-footer";
 import { h } from "./dom";
 import { t } from "./i18n";
-import type { WorkbenchPaper, WorkbenchPaperList } from "../papers";
+import type { PaperScope, WorkbenchPaper, WorkbenchPaperList } from "../papers";
 import { calendarStateLabels } from "./calendar";
 import { announcementOffer } from "./run-status";
 
 // Titles and snippets are inside controls: format scientific text without nesting links.
 export const scientificInline = (source: string): DocumentFragment => markdownInline(renderInlineMarkdownNodes(source, { resolveLink: () => null }));
 const scientificBody = (source: string): HTMLDivElement => markdownBody(renderMarkdown(source).nodes);
-export const scopes = { all: "全部论文", inbox: "未标记", to_read: "待读", read: "已读", starred: "收藏" };
-const statuses = { inbox: "未标记", to_read: "待读", read: "已读", reading: "阅读中", saved: "已保存", ignored: "已忽略" };
+export const scopes: Record<PaperScope, string> = { all: "全部论文", inbox: "未标记", to_read: "待读", read: "已读", saved: "已保存", starred: "收藏", ignored: "已忽略" };
+const statuses = { inbox: "未标记", to_read: "待读", read: "已读", ignored: "已忽略", reading: "阅读中", saved: "已保存" };
 export function marks(paper: WorkbenchPaper, pending = false): HTMLElement {
-  const standard = ["inbox", "to_read", "read"];
+  const standard = ["inbox", "to_read", "read", "ignored"];
   return h("div", { class: "paper-marks", "data-key": paper.key },
     h("select", { "data-mark": "status", "aria-label": t("阅读状态 · {0}", paper.title), disabled: pending },
       ...Object.entries(statuses).filter(([key]) => standard.includes(key) || key === paper.status)

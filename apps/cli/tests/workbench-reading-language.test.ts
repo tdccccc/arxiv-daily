@@ -35,6 +35,7 @@ it("translates paper controls while preserving user titles, topics, authors and 
   expect(root.querySelector(".overview-content h2")?.textContent).toBe("Core problem");
   expect(root.querySelector(".overview-content p")?.textContent).toBe("主要结果");
   expect(root.querySelector('[data-mark="status"]')?.getAttribute("aria-label")).toBe("Reading status · 核心问题");
+  expect(root.querySelector('[data-mark="status"]')?.textContent).toContain("Ignored");
   expect(root.querySelector('[data-source="pdf"]')?.textContent).toBe("Read PDF ↗");
   root.innerHTML = paperRows({ papers: [paper] } as WorkbenchPaperList, new Set());
   expect(root.querySelector(".detail-availability")?.textContent).toBe("No detailed summary yet");

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { getBusinessSetting, TIMEZONE_OPTIONS } from "@arxiv-daily/core";
 import { renderInitToml, runInit } from "../src/init";
 
@@ -252,6 +252,58 @@ describe("CLI init template", () => {
     expect(errors.join(" ")).toContain("turn thinking mode off");
     expect(out.join(" ")).toContain("Chat OK");
     expect(body).toContain("thinking_mode = false");
+  });
+
+  it("passes the selected Anthropic provider to defaultFetchModels so /v1/models uses x-api-key instead of Bearer", async () => {
+    const requests: Array<{ url: string; headers: Record<string, string> }> = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = Object.fromEntries(
+        Object.entries((init?.headers ?? {}) as Record<string, string>).map(([k, v]) => [k.toLowerCase(), v]),
+      );
+      requests.push({ url: String(input), headers });
+      return new Response(JSON.stringify({ data: [{ id: "claude-sonnet-4-6" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", mockFetch);
+    let body = "";
+    try {
+      const code = await runInit({
+        configPath: "/tmp/init-anthropic-models.toml",
+        isTTY: true,
+        ask: async prompt => {
+          if (prompt.startsWith("Vault root")) return "/tmp/vault-test";
+          if (prompt.startsWith("LLM provider")) return "3"; // anthropic
+          if (prompt.startsWith("API base URL")) return "https://api.anthropic.com/v1";
+          if (prompt.startsWith("LLM API key")) return "sk-ant-test";
+          if (prompt.startsWith("Test connection and load model list?")) return "y";
+          if (prompt.startsWith("Model")) return "1";
+          if (prompt.startsWith("Enable thinking mode?")) return "n";
+          if (prompt.startsWith("Topic name")) return "My research";
+          if (prompt.startsWith("Topic tag")) return "my-research";
+          if (prompt.startsWith("Topic description")) return "alignment evaluations";
+          if (/schedule/i.test(prompt)) return "n";
+          return "";
+        },
+        testChat: async () => ({ success: true }),
+        readFile: async () => { throw Object.assign(new Error("missing"), { code: "ENOENT" }); },
+        mkdir: async () => {},
+        writeFile: async (_path, text) => { body = text; },
+        stdout: { write: () => {} },
+        stderr: { write: () => {} },
+      });
+      expect(code).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.url).toBe("https://api.anthropic.com/v1/models");
+    expect(requests[0]!.headers["x-api-key"]).toBe("sk-ant-test");
+    expect(requests[0]!.headers["anthropic-version"]).toBeTruthy();
+    expect(requests[0]!.headers["authorization"]).toBeUndefined();
+    expect(body).toContain('provider = "anthropic"');
+    expect(body).toContain('model = "claude-sonnet-4-6"');
   });
 
 });

@@ -9,6 +9,7 @@ import { defaultCliVaultRoot } from "../config-path";
 import { patchConfigToml } from "../config-write";
 import { extendedSettings, type ExtendedSettingsValues } from "./settings-fields";
 import { patchWorkbenchBusinessSettings } from "./settings-adapter";
+import { inferLlmProviderFromBaseUrl } from "./llm-provider";
 import { WorkbenchError } from "./documents";
 
 export interface WorkbenchSettingsValues extends ExtendedSettingsValues {
@@ -28,7 +29,7 @@ export async function readWorkbenchSettings(configPath: string): Promise<Workben
   return {
     setupRequired: config === null, revision: config?.configRevision ?? null, configPath,
     // First run suggests the same save root as `init`, so edits can autosave from the start.
-    values: { ...extendedSettings(config), vaultRoot: config?.vaultRoot ?? defaultCliVaultRoot(), baseUrl, provider: settings.llm.provider, model: settings.llm.model,
+    values: { ...extendedSettings(config), vaultRoot: config?.vaultRoot ?? defaultCliVaultRoot(), baseUrl, provider: inferLlmProviderFromBaseUrl(baseUrl) ?? settings.llm.provider, model: settings.llm.model,
       apiKeyConfigured: Boolean(settings.llm.apiKey.trim()), categories: arxivCategories(settings.arxiv), timezone: settings.arxiv.timezone,
       summaryLanguage: settings.output.summaryLanguage ?? "zh", topics: structuredClone(settings.arxiv.topics),
       dailyDir: settings.output.dailyDir, papersDir: settings.output.papersDir },

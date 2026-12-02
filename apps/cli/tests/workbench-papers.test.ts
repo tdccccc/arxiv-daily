@@ -162,3 +162,53 @@ it("loads generation metrics only for one paper and identifies the whole daily r
   const legacy = await (await get("api/paper?key=arxiv:2609.10003")).json();
   expect(legacy.paper.generation).toBeNull();
 });
+
+it("supports marking and restoring ignored papers and exposes Obsidian legacy saved status in counts and scopes", async () => {
+  const { mark, get, index } = await fixture();
+  await index.setStatus("2609.10001", "saved");
+  await index.setPriority("2609.10002", "high");
+  expect((await mark({ key: "arxiv:2609.10002", action: "status", value: "ignored", expected: "inbox" })).status).toBe(200);
+  expect(await index.get("2609.10002")).toMatchObject({ status: "ignored", priority: "high" });
+
+  const all = await (await get("api/papers")).json();
+  expect(all.total).toBe(2);
+  expect(all.libraryCount).toBe(2);
+  expect(all.counts).toEqual({ all: 2, inbox: 1, to_read: 0, read: 0, saved: 1, starred: 0, ignored: 1 });
+  expect(all.counts.inbox + all.counts.to_read + all.counts.read + all.counts.saved).toBe(all.counts.all);
+  expect(all.papers.map((p: { arxivId: string }) => p.arxivId)).not.toContain("2609.10002");
+
+  const savedOnly = await (await get("api/papers?scope=saved")).json();
+  expect(savedOnly.total).toBe(1);
+  expect(savedOnly.papers[0]).toMatchObject({ arxivId: "2609.10001", status: "saved" });
+
+  const ignoredOnly = await (await get("api/papers?scope=ignored")).json();
+  expect(ignoredOnly.total).toBe(1);
+  expect(ignoredOnly.papers[0]).toMatchObject({ arxivId: "2609.10002", status: "ignored", starred: true });
+  expect((await (await get("api/papers?scope=ignored&q=Calibration")).json()).total).toBe(1);
+  expect((await (await get("api/papers?scope=ignored&q=Unmatched")).json()).total).toBe(0);
+
+  expect((await mark({ key: "arxiv:2609.10002", action: "status", value: "read", expected: "ignored" })).status).toBe(200);
+  const restored = await (await get("api/papers")).json();
+  expect(restored.counts).toEqual({ all: 3, inbox: 1, to_read: 0, read: 1, saved: 1, starred: 1, ignored: 0 });
+});
+
+it("attaches indexed paper state to Paper Note documents without breaking unindexed notes or daily reports", async () => {
+  const { get, config, report, note, index } = await fixture();
+  await index.setStatus("2609.10001", "to_read");
+  await index.setPriority("2609.10001", "high");
+  const noteDoc = await (await get(`api/document?path=${encodeURIComponent(note)}`)).json();
+  expect(noteDoc.paper).toMatchObject({ key: "arxiv:2609.10001", status: "to_read", priority: "high", starred: true });
+
+  const dailyDoc = await (await get(`api/document?path=${encodeURIComponent(report)}`)).json();
+  expect(dailyDoc.paper).toBeUndefined();
+
+  const standalone = "research/papers/standalone.md";
+  await writeFile(join(config.vaultRoot, standalone), "# Standalone note\n");
+  const standaloneDoc = await (await get(`api/document?path=${encodeURIComponent(standalone)}`)).json();
+  expect(standaloneDoc.paper).toBeUndefined();
+
+  const byArxivId = "research/papers/2609.10002.md";
+  await writeFile(join(config.vaultRoot, byArxivId), '---\narxiv_id: "2609.10002"\n---\n# Matched by id\n');
+  const matchedDoc = await (await get(`api/document?path=${encodeURIComponent(byArxivId)}`)).json();
+  expect(matchedDoc.paper).toMatchObject({ key: "arxiv:2609.10002", status: "inbox" });
+});
