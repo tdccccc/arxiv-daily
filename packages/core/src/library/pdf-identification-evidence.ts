@@ -16,6 +16,7 @@ import { Inflate } from "pako";
  * file unresolved); custom-encoded fonts may produce garbage titles, which
  * the title-usage filter rejects.
  */
+import { modernArxivResources } from "../utils/arxiv";
 import {
   extractArxivIdsFromText,
   modernArxivIdFromText,
@@ -243,7 +244,9 @@ function infoDictArxivId(latin: string): string | undefined {
   const region = latin.slice(0, META_REGION_BYTES);
   const match = region.match(/\/arXivID\s*\(([^)]{5,200})\)/i)
     ?? region.match(/\/arXiv\s*\(([^)]{5,200})\)/i);
-  return match ? modernArxivIdFromText(match[1]!) : undefined;
+  if (!match) return undefined;
+  const raw = match[1]!.trim();
+  return modernArxivResources(raw)?.id ?? modernArxivIdFromText(raw);
 }
 
 /** /Title from the head/tail metadata region (literal, hex, or UTF-16), filtered for usability. */

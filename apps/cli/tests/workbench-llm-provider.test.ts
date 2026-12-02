@@ -122,7 +122,27 @@ describe("workbench LLM provider inference", () => {
       config,
     );
     expect((doc.llm as Record<string, unknown>).provider).toBe("openai");
+    expect((doc.llm as Record<string, unknown>).base_url).toBe("https://my-proxy.example");
     expect((doc.llm as Record<string, unknown>).model).toBe("new-model");
+  });
+
+  it("still rejects invalid credentials or query strings on an otherwise matching baseUrl", async () => {
+    const { config, configPath } = await writeConfigFixture({
+      provider: "openai",
+      base_url: "https://my-proxy.example",
+      model: "old-model",
+    });
+    const doc = parse(await fs.readFile(configPath, "utf8")) as Record<string, unknown>;
+    expect(() => patchWorkbenchBusinessSettings(
+      doc,
+      { baseUrl: "https://user:secret@my-proxy.example", provider: "openai" },
+      config,
+    )).toThrow("Invalid llm.baseUrl");
+    expect(() => patchWorkbenchBusinessSettings(
+      doc,
+      { baseUrl: "https://my-proxy.example?token=secret", provider: "openai" },
+      config,
+    )).toThrow("Invalid llm.baseUrl");
   });
 
   it("projects Anthropic provider when reading a stale config and uses Anthropic headers when listing models", async () => {
