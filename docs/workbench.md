@@ -51,7 +51,7 @@ The reading footer shows input/output/total tokens, generation duration, and the
 
 ## Settings
 
-Settings mirrors the Obsidian plugin's section order: LLM, arXiv categories, research topics, automatic detail notes, output & schedule, personal library, email delivery, advanced, and help.
+Settings mirrors the shared section order (with Workbench Appearance added before Advanced): Enable, LLM, arXiv categories, Research topics, Automatic detail notes, Timezone, Output & schedule, Personal library, Email delivery, Appearance, Advanced, and Help & feedback.
 
 - Changes save automatically; closing Settings waits for a pending save (retry on failure, or discard).
 - Secret fields (API keys) stay blank and keep the existing saved value when left empty. **Show** reveals a saved key; **Hide** clears the reveal.

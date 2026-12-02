@@ -78,7 +78,7 @@ Zero, negative numbers, fractions, and quoted strings are rejected; missing valu
 | `run --today` | Generate today's report (typical cron entry) |
 | `run --date YYYY-MM-DD` | Generate (or retry) a report for a specific date |
 | `run --id ARXIV_ID [--date YYYY-MM-DD]` | Generate a paper note for one arXiv ID |
-| `email test\|status\|verify-start` | Send a test digest, check delivery config, or start hosted-email verification |
+| `email test [--date YYYY-MM-DD]\|status\|verify-start` | Send a test digest (optionally for a specific date), check delivery config, or start hosted-email verification |
 | `schedule show\|install\|uninstall` | Inspect or manage the cron entry (Linux/macOS/WSL only) |
 | `data export --out PATH.zip` / `data import PATH.zip [--yes]` | Back up or restore your vault |
 | `help` | Print full usage |

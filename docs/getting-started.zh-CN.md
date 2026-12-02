@@ -75,7 +75,7 @@ Uncertainty calibration for photometric redshift estimation
 Benchmarks and systematics of photometric redshift catalogs
 ```
 
-可先用模板，再改成你的方向。文献库提出的方向需要审核接受才会加入普通主题；未接受候选不参与筛选。
+可手动添加主题，也可从个人文献库生成候选方向（旧版设置页也提供可选的快速模板）。文献库提出的方向需要审核接受才会加入普通主题；未接受候选不参与筛选。
 
 **论文总结（可选加深）：**  
 每个 topic 的 **Detail report** 表示：该主题下的论文是否有机会生成 `papers/` 里更长的 **论文总结**（不只是日报里的短条目）。列表下方的 **Automatic detail notes**（Fewer / Recommended / More）控制自动写总结的频率。之后仍可手动生成（例如 **Summarize by arXiv ID**）。
@@ -170,6 +170,19 @@ Beta 额度偏小（每个已验证邮箱每个 UTC 日仅少量消息，测试�
 - 往目录里加入、删除或改名 PDF 后，直接运行索引即可：索引会先用本地文件清单与上次扫描比对，只有发现差异才重新扫描，且只为新论文联网查询 arXiv；目录没变则不重扫、也不联网。索引完成后，若有 3 篇及以上新论文尚未反映在方向建议中，会弹出一条提醒。提醒只是提示：在你于审核页选择 **更新方向建议** 之前，不会调用模型；更新只把新论文（连同你现有的方向）发给模型，并告诉你其中有几篇已被现有方向覆盖。命令行里可用 `library propose --new` 发起同样的更新。
 - 多次修改文献库后，可以回收不再使用的搜索索引：先关闭使用同一 vault 的其他所有 Obsidian 窗口、CLI 任务和工作台客户端并保持关闭，再在命令面板运行 **Clean up old personal library search indexes…** 并确认（CLI：`arxiv-daily library maintain --other-clients-closed`）。当前索引和备份索引会保留，且它不会自动运行。
 
+个人文献库在 Obsidian 命令面板中的常用命令（选择文献目录后可用）：
+
+| 命令 | 作用 |
+|---|---|
+| `Review personal library directions` | 审核、编辑、预览或接受候选主题与方向，或基于新增论文更新方向建议 |
+| `Preview personal library files` | 本地只读查看哪些 PDF 会纳入、哪些文件会被忽略（不需要模型授权） |
+| `Scan personal library folder (rebuild catalog)` | 扫描文献目录，重新识别 PDF 并重建本地目录记录 |
+| `Reload personal library catalog from disk` | 从磁盘重新读取已保存的目录记录，不重新扫描目录 |
+| `Index personal library titles and abstracts` | 建立或增量更新标题与摘要搜索索引（目录有变化时自动先扫描） |
+| `Search personal library titles and abstracts…` | 按标题与摘要检索已索引的个人文献并打开对应本地 PDF |
+| `Clean up old personal library search indexes…` | 在关闭其他客户端后回收旧的搜索索引版本 |
+| `Diagnose library search runtime` | 检测本地 PDF 提取（`pdf.js`）与嵌入运行环境是否就绪 |
+
 ## 常见问题
 
 | 情况 | 可尝试 |
@@ -195,4 +208,4 @@ arxiv-daily init          # 交互向导；Enter 保留默认值
 arxiv-daily run --today
 ```
 
-配置在 `~/.config/arxiv-daily/config.toml`。卸载：`npm uninstall -g arxiv-daily`（配置和 vault 不会自动删）。Windows 上定时建议用 **WSL**，或继续用插件。详见 [CLI README](../apps/cli/README.md) · [0.3.4 说明](releases/0.3.4.md)。
+配置在 `~/.config/arxiv-daily/config.toml`。卸载：`npm uninstall -g arxiv-daily`（配置和 vault 不会自动删）。Windows 上定时建议用 **WSL**，或继续用插件。详见 [CLI 说明](../apps/cli/README.zh-CN.md) · [工作台指南](workbench.zh-CN.md)。

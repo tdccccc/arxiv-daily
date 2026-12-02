@@ -154,7 +154,7 @@ const fields: Record<BusinessSettingId, SettingMetadata> = {
   "detailProfile": {
     "key": "detailSelection.profile",
     "name": "Automatic detail notes",
-    "description": "How often the plugin writes a longer note for a paper. Only topics with Detail report turned on are considered. Manual “summarize paper” is unchanged.",
+    "description": "How often arXiv Daily writes a longer note for a paper. Only topics with Detail report turned on are considered. Manual “summarize paper” is unchanged.",
     "control": "dropdown",
     "options": {
       "conservative": "Fewer",
@@ -218,7 +218,7 @@ const fields: Record<BusinessSettingId, SettingMetadata> = {
   "tickInterval": {
     "key": "schedule.tickIntervalMin",
     "name": "Check every (minutes)",
-    "description": "How often the plugin looks for a day that still needs a report. Default is 20 minutes.",
+    "description": "How often arXiv Daily looks for a day that still needs a report. Default is 20 minutes.",
     "control": "text"
   },
   "library": {

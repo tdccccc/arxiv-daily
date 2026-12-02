@@ -2,7 +2,7 @@
 
 # 工作台（Workbench）
 
-[arXiv Daily](https://github.com/tdccccc/arxiv-daily) 的本地浏览器阅读器——不需要 Obsidian。同一个阅读器也嵌入在 [DSH 插件](../extensions/dsh-arxiv-daily/README.md)的侧栏中。
+[arXiv Daily](https://github.com/tdccccc/arxiv-daily) 的本地浏览器阅读器——不需要 Obsidian。同一个阅读器也嵌入在 [DSH 插件](../extensions/dsh-arxiv-daily/README.zh-CN.md)的侧栏中。
 
 ## 打开方式
 
@@ -51,7 +51,7 @@ arxiv-daily ui --no-open     # 只打印地址，不自动打开浏览器
 
 ## 设置
 
-设置页沿用 Obsidian 插件的分区顺序：LLM、arXiv 分类、研究主题、自动详细总结、输出与定时、个人文献库、邮件发送、高级、帮助。
+设置页沿用共享分区顺序（并在“高级”前加入“外观”）：启用（Enable）、大语言模型（LLM）、arXiv 分类、研究主题、自动详细总结、时区、输出与定时、个人文献库、邮件投递、外观、高级、帮助与反馈。
 
 - 修改后自动保存；关闭设置页会等待保存完成，失败时可以重试或放弃修改。
 - 密钥类字段留空表示保留已保存的值，默认不回显。点击 **Show** 可以按需显示已保存的密钥，**Hide** 清除显示。

@@ -78,7 +78,7 @@ max_daily_papers = 20
 | `run --today` | 生成今天的日报（典型的 cron 用法） |
 | `run --date YYYY-MM-DD` | 生成（或重试）某一天的日报 |
 | `run --id ARXIV_ID [--date YYYY-MM-DD]` | 为单篇论文生成详细总结 |
-| `email test\|status\|verify-start` | 发送测试邮件、查看发送配置，或启动托管邮件验证 |
+| `email test [--date YYYY-MM-DD]\|status\|verify-start` | 发送测试邮件（可选指定日期）、查看发送配置，或启动托管邮件验证 |
 | `schedule show\|install\|uninstall` | 查看或管理 cron 任务（仅限 Linux/macOS/WSL） |
 | `data export --out PATH.zip` / `data import PATH.zip [--yes]` | 备份或恢复 vault |
 | `help` | 打印完整用法 |
