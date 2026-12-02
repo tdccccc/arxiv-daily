@@ -8,11 +8,11 @@ import {
 } from "@arxiv-daily/core";
 import type { CliRuntimeConfig } from "./config";
 import type { CliIo } from "./main-types";
+import { getCliVersion } from "./version";
 
 const MANIFEST_NAME = "arxiv-daily-export.json";
 const LOGICAL = ["daily", "papers", ".index"] as const;
 const LEGACY_INDEX_DIR = "arxiv-daily/.index";
-const EXPORTER_VERSION = "0.3.5";
 export const DATA_IMPORT_LIMITS = Object.freeze({
   archiveBytes: 512 * 1024 * 1024,
   entryCount: 10_000,
@@ -115,7 +115,7 @@ export async function dataExport(
       exportedAt: new Date().toISOString(),
       contents: ["daily", "papers", "index"],
       fileCount: files.length,
-      outputLayout: { ...layout, exporterVersion: EXPORTER_VERSION },
+      outputLayout: { ...layout, exporterVersion: getCliVersion() },
     },
     null,
     2,
@@ -275,6 +275,7 @@ export async function dataImport(
 
   const targetLayout = outputLayout(config);
   const targetRoots = dataRoots(config);
+  await ensureVaultRootDirectory(config.vaultRoot);
   const vaultReal = await validateVaultRoot(config.vaultRoot);
   for (const root of Object.values(targetRoots)) {
     await assertSafePath(config.vaultRoot, vaultReal, root, false);
@@ -735,6 +736,16 @@ function resolveArchiveTarget(
     throw new Error(`unsafe archive path: ${archiveName}`);
   }
   return target;
+}
+
+async function ensureVaultRootDirectory(vaultRoot: string): Promise<void> {
+  const root = path.resolve(vaultRoot);
+  try {
+    await fs.lstat(root);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    await fs.mkdir(root, { recursive: true });
+  }
 }
 
 async function validateVaultRoot(vaultRoot: string): Promise<string> {

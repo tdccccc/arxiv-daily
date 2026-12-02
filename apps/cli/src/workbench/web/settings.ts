@@ -1,4 +1,4 @@
-import { t, setUiLanguage } from "./i18n";
+import { t, getUiLanguage, setUiLanguage } from "./i18n";
 import type { UiAppearancePreferences } from "@arxiv-daily/core";
 import { h, type DomAttrs } from "./dom";
 import { modelCombobox, mountModelCombobox } from "./model-combobox";
@@ -134,11 +134,15 @@ export function settingsForm(snapshot: SettingsSnapshot, firstReportComplete = f
    ]),
   ];
  });
+ const docLanguage = appearance === DEFAULT_UI_APPEARANCE ? getUiLanguage() : appearance.language;
+ const docsUrl = docLanguage === 'zh'
+  ? "https://github.com/tdccccc/arxiv-daily/blob/main/docs/getting-started.zh-CN.md"
+  : "https://github.com/tdccccc/arxiv-daily/blob/main/docs/getting-started.md";
  return h("form", { class: "settings-form" },
   h("div", { class: "settings-host-context" },
    h("p", null, t(snapshot.setupRequired ? '首次使用：选择保存目录，再配置下方 LLM 和研究主题。' : '修改会自动保存并立即生效。')),
    h("label", null, t('保存根目录（本机绝对路径）'), input('vaultRoot',v.vaultRoot)),
-   h("p", null, t('模型 API 与 DSH / Claude Code 对话模型独立。密钥留空保留现有值。')),
+   h("p", null, t('模型 API 独立配置，仅用于 arXiv Daily。密钥留空保留现有值。')),
    h("code", null, snapshot.configPath),
   ),
   h("div", { class: "settings-setup-host" }, settingsSetupGuide(snapshot,firstReportComplete,firstReport)),
@@ -146,7 +150,7 @@ export function settingsForm(snapshot: SettingsSnapshot, firstReportComplete = f
   group('Help & feedback',[
    row('Report a bug', h("a", { href: "https://github.com/tdccccc/arxiv-daily/issues/new?body=-%20arXiv%20Daily%3A%20Workbench", target: "_blank", rel: "noopener noreferrer" }, t('Open'))),
    row('Request a feature', h("a", { href: "https://github.com/tdccccc/arxiv-daily/issues/new", target: "_blank", rel: "noopener noreferrer" }, t('Open'))),
-   row('Documentation', h("a", { href: "https://github.com/tdccccc/arxiv-daily/blob/main/docs/getting-started.md", target: "_blank", rel: "noopener noreferrer" }, t('Open'))),
+   row('Documentation', h("a", { href: docsUrl, target: "_blank", rel: "noopener noreferrer" }, t('Open'))),
    row('Repository', h("a", { href: "https://github.com/tdccccc/arxiv-daily", target: "_blank", rel: "noopener noreferrer" }, t('Open'))),
   ]),
   h("div", { class: "settings-action-host" }),
@@ -543,6 +547,7 @@ export function bindSettings(form: HTMLFormElement, snapshot: SettingsSnapshot, 
    if(name==='library-build'){
     await refreshLibrary();
     if(library?.status.kind!=='authorized' && library?.disclosure){
+     if(!form.isConnected)return;
      const lines=[t('Folder: {0}',library.disclosure.selectedRoot),t('Eligible files: {0}',library.disclosure.eligibleExtensions.join(', ')),t('Processing depth: {0}',t(library.disclosure.processingDepth==='full-text'?'Titles and abstracts':library.disclosure.processingDepth)),t('Model endpoint: {0}',library.disclosure.endpoint),...(library.disclosure.embeddingEndpoint?[t('Embedding endpoint: {0}',library.disclosure.embeddingEndpoint)]:[])];
      find('.settings-action-host').replaceChildren(
       h("div", { class: "settings-confirm", role: "group", "aria-label": t('Library processing consent') },
@@ -552,6 +557,7 @@ export function bindSettings(form: HTMLFormElement, snapshot: SettingsSnapshot, 
        button('cancel-action','Cancel'),
       ),
      );
+     revealConfirm();
      return;
     }
    }

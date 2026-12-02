@@ -2,7 +2,7 @@ import { open, readdir, realpath, stat, type FileHandle } from "node:fs/promises
 import path from "node:path";
 import { derivePaperInboxPaths, modernArxivResources } from "@arxiv-daily/core";
 import type { CliRuntimeConfig } from "../config";
-import { describeMarkdown, renderMarkdown } from "./markdown";
+import { describeMarkdown, encodeUrlFragment, renderMarkdown } from "./markdown";
 
 export interface DocumentEntry {
   path: string;
@@ -138,18 +138,20 @@ export class WorkbenchDocuments {
 
   private resolveLink(raw: string, from: string, entries: DocumentEntry[], kind: "link" | "image"): string | null {
     if (/^(https?:|mailto:)/i.test(raw)) return raw;
-    if (raw.startsWith("#")) return kind === "link" ? raw : null;
-    if (/^[a-z][a-z\d+.-]*:/i.test(raw) || raw.startsWith("/") || raw.includes("\\")) return null;
-    let target: string;
-    try { target = decodeURIComponent(raw); } catch { return null; }
-    const [name, ...hash] = target.split("#");
-    const fragment = hash.length ? `#${hash.join("#")}` : "";
+    if (raw.startsWith("#")) return kind === "link" ? encodeUrlFragment(raw.slice(1)) : null;
+    const hashIndex = raw.indexOf("#");
+    const rawPath = hashIndex >= 0 ? raw.slice(0, hashIndex) : raw;
+    if (/^[a-z][a-z\d+.-]*:/i.test(rawPath) || rawPath.startsWith("/") || rawPath.includes("\\")) return null;
+    const fragment = hashIndex >= 0 ? encodeUrlFragment(raw.slice(hashIndex + 1)) : "";
+    if (fragment === null) return null;
+    let name: string;
+    try { name = decodeURIComponent(rawPath); } catch { return null; }
     if (kind === "link") {
-      const document = this.findDocument(name || "", from, entries);
+      const document = this.findDocument(name, from, entries);
       if (document) return `?document=${encodeURIComponent(document.path)}${fragment}`;
     }
-    const asset = path.posix.normalize(path.posix.join(path.posix.dirname(from), name || ""));
-    const rooted = this.allowedPath(name || "", true) ? name! : asset;
+    const asset = path.posix.normalize(path.posix.join(path.posix.dirname(from), name));
+    const rooted = this.allowedPath(name, true) ? name : asset;
     if (this.allowedPath(rooted, true) && MIME[path.posix.extname(rooted).toLowerCase()]) return `api/asset?path=${encodeURIComponent(rooted)}${fragment}`;
     return null;
   }

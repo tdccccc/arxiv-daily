@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
+import { parse as parseToml } from "smol-toml";
 import { getBusinessSetting, TIMEZONE_OPTIONS } from "@arxiv-daily/core";
+import { loadCliConfig } from "../src/config";
 import { renderInitToml, runInit } from "../src/init";
 
 describe("CLI init template", () => {
-  it("writes English comments with schema_version at the end", () => {
+  it("writes English comments with schema_version at the TOML root and directions instead of legacy description", () => {
     const body = renderInitToml({
       vaultRoot: "/vault",
       cacheDir: "/vault/.cache/arxiv-daily",
@@ -19,7 +21,7 @@ describe("CLI init template", () => {
       topic: {
         name: "ML",
         tag: "ml",
-        description: "machine learning papers",
+        directions: ["machine learning papers"],
         detail: true,
       },
       email: {
@@ -41,7 +43,19 @@ describe("CLI init template", () => {
     });
     expect(body).toContain("arXiv Daily — CLI config");
     expect(body).toContain("Do not change unless a release note tells you to");
-    expect(body.trimEnd().endsWith("schema_version = 1")).toBe(true);
+    expect(body.indexOf("schema_version = 1")).toBeGreaterThan(-1);
+    expect(body.indexOf("schema_version = 1")).toBeLessThan(body.indexOf("[llm]"));
+    const parsed = parseToml(body) as {
+      schema_version?: unknown;
+      advanced?: Record<string, unknown>;
+      arxiv?: { topics?: Array<Record<string, unknown>> };
+    };
+    expect(parsed.schema_version).toBe(1);
+    expect(parsed.advanced?.schema_version).toBeUndefined();
+    expect(parsed.arxiv?.topics?.[0]?.directions).toEqual([
+      { text: "machine learning papers", origin: "manual" },
+    ]);
+    expect(parsed.arxiv?.topics?.[0]?.description).toBeUndefined();
     expect(body).not.toContain("可含密钥");
     expect(body).toContain('categories = ["cs.LG", "cs.AI"]');
     expect(body).toContain('provider = "openai"');
@@ -99,9 +113,11 @@ describe("CLI init template", () => {
     expect(written[0]!.body).toContain("model-a");
     expect(written[0]!.body).toContain("photo-z");
     expect(written[0]!.body).toContain("https://api.example.com/v1");
-    expect(written[0]!.body.trimEnd().endsWith("schema_version = 1")).toBe(
-      true,
+    expect((parseToml(written[0]!.body) as { schema_version?: unknown }).schema_version).toBe(1);
+    expect(written[0]!.body.indexOf("schema_version = 1")).toBeLessThan(
+      written[0]!.body.indexOf("[llm]"),
     );
+    expect(written[0]!.body).toContain('directions = [{ text = "photo-z methods", origin = "manual" }]');
     expect(written[0]!.body).toContain("detail = false");
     expect(written[0]!.body).toContain("\nmax_daily_papers = 20\n");
     expect(written[0]!.body).toContain("thinking_mode = true");
@@ -124,7 +140,7 @@ describe("CLI init template", () => {
         if (prompt.startsWith("API base URL")) return "https://model.test/v1";
         if (prompt.startsWith("LLM API key")) return "test-key";
         if (prompt.startsWith("Topic tag slug")) return tags.shift() ?? "photo-z";
-        if (prompt.startsWith("Topic description")) return descriptions.shift() ?? "photo-z methods";
+        if (prompt.startsWith("Research direction")) return descriptions.shift() ?? "photo-z methods";
         if (/fetch|connect|thinking|schedule/i.test(prompt)) return "n";
         return "";
       },
@@ -134,9 +150,9 @@ describe("CLI init template", () => {
     });
     expect(code).toBe(0); expect(tags).toEqual([]); expect(descriptions).toEqual([]);
     expect(errors.join(" ")).toContain("A tag can have at most 120 characters");
-    expect(errors.join(" ")).toContain("A topic description can have at most 1000 characters");
+    expect(errors.join(" ")).toContain("A research direction can have at most 1000 characters");
     expect(body).toContain('tag = "photo-z"');
-    expect(body).toContain("photo-z methods");
+    expect(body).toContain('directions = [{ text = "photo-z methods", origin = "manual" }]');
   });
   it("requires a real research direction instead of the former placeholder", async () => {
     const descriptions = ["", "Describe in natural language what papers belong in this topic", "photo-z methods"];
@@ -146,7 +162,7 @@ describe("CLI init template", () => {
       ask: async prompt => {
         if (prompt.startsWith("API base URL")) return "https://model.test/v1";
         if (prompt.startsWith("LLM API key")) return "test-key";
-        if (prompt.startsWith("Topic description")) return descriptions.shift() ?? "photo-z methods";
+        if (prompt.startsWith("Research direction")) return descriptions.shift() ?? "photo-z methods";
         if (/fetch|connect|thinking|schedule/i.test(prompt)) return "n";
         return "";
       },
@@ -159,7 +175,8 @@ describe("CLI init template", () => {
     expect(errors.join(" ")).toContain("Required — one sentence");
     expect(errors.join(" ")).toContain("Replace the example with your own research direction");
     expect(body).toContain('name = "My research"');
-    expect(body).toContain('description = "photo-z methods"');
+    expect(body).toContain('directions = [{ text = "photo-z methods", origin = "manual" }]');
+    expect(body).not.toContain('description =');
     expect(body).not.toContain("Describe in natural language");
     expect(out.join("")).not.toContain("Optional: refine");
   });
@@ -174,7 +191,7 @@ describe("CLI init template", () => {
         if (prompt.startsWith("LLM API key")) return "test-key";
         if (prompt.startsWith("Timezone for")) return "__other__";
         if (prompt.startsWith("IANA timezone")) return zones.shift() ?? "Pacific/Auckland";
-        if (prompt.startsWith("Topic description")) return "photo-z methods";
+        if (prompt.startsWith("Research direction")) return "photo-z methods";
         if (/fetch|connect|thinking|schedule/i.test(prompt)) return "n";
         return "";
       },
@@ -202,7 +219,7 @@ describe("CLI init template", () => {
         if (prompt.startsWith("Enable thinking mode?")) { thinkingPrompt = prompt; return ""; }
         if (prompt.startsWith("Topic name")) return "My research";
         if (prompt.startsWith("Topic tag")) return "my-research";
-        if (prompt.startsWith("Topic description")) return "photo-z methods";
+        if (prompt.startsWith("Research direction")) return "photo-z methods";
         if (/fetch|connect|test chat|schedule/i.test(prompt)) return "n";
         return "";
       },
@@ -232,7 +249,7 @@ describe("CLI init template", () => {
         if (prompt.startsWith("Keep these settings anyway?")) return "n";
         if (prompt.startsWith("Topic name")) return "My research";
         if (prompt.startsWith("Topic tag")) return "my-research";
-        if (prompt.startsWith("Topic description")) return "photo-z methods";
+        if (prompt.startsWith("Research direction")) return "photo-z methods";
         return "";
       },
       fetchModels: async () => [],
@@ -282,7 +299,7 @@ describe("CLI init template", () => {
           if (prompt.startsWith("Enable thinking mode?")) return "n";
           if (prompt.startsWith("Topic name")) return "My research";
           if (prompt.startsWith("Topic tag")) return "my-research";
-          if (prompt.startsWith("Topic description")) return "alignment evaluations";
+          if (prompt.startsWith("Research direction")) return "alignment evaluations";
           if (/schedule/i.test(prompt)) return "n";
           return "";
         },
@@ -304,6 +321,87 @@ describe("CLI init template", () => {
     expect(requests[0]!.headers["authorization"]).toBeUndefined();
     expect(body).toContain('provider = "anthropic"');
     expect(body).toContain('model = "claude-sonnet-4-6"');
+  });
+
+  it.each([false, true])("steps back from email to thinking without looping when tryFetch is %s", async (tryFetch) => {
+    let body = "";
+    let emailVisits = 0;
+    let thinkingVisits = 0;
+    const chatTests = vi.fn(async () => ({ success: true }));
+    const code = await runInit({
+      configPath: "/tmp/init-email-back.toml",
+      isTTY: true,
+      ask: async (prompt) => {
+        if (prompt.startsWith("Vault root")) return "/tmp/vault-test";
+        if (prompt.startsWith("API base URL")) return "https://model.test/v1";
+        if (prompt.startsWith("LLM API key")) return "test-key";
+        if (prompt.startsWith("Test connection and load model list?")) return tryFetch ? "y" : "n";
+        if (prompt.startsWith("Enable thinking mode?")) {
+          thinkingVisits += 1;
+          return thinkingVisits === 1 ? "y" : "n";
+        }
+        if (prompt.startsWith("Reasoning effort")) return "3";
+        if (prompt.startsWith("Email digests")) {
+          emailVisits += 1;
+          return emailVisits === 1 ? "back" : "1";
+        }
+        if (prompt.startsWith("Research direction")) return "galaxy lensing";
+        if (/schedule/i.test(prompt)) return "n";
+        return "";
+      },
+      fetchModels: async () => ["m1"],
+      testChat: chatTests,
+      readFile: async () => { throw Object.assign(new Error("missing"), { code: "ENOENT" }); },
+      mkdir: async () => {},
+      writeFile: async (_path, text) => { body = text; },
+      stdout: { write: () => {} },
+      stderr: { write: () => {} },
+    });
+    expect(code).toBe(0);
+    expect(emailVisits).toBe(2);
+    expect(thinkingVisits).toBe(2);
+    expect(body).toContain("thinking_mode = false");
+    expect(chatTests).toHaveBeenCalledTimes(tryFetch ? 2 : 0);
+  });
+
+  it("validates schedule.on during init so invalid HH:MM input cannot brick config.toml", async () => {
+    const times = ["9am", "25:00", "12:60", "9:30"];
+    const errors: string[] = [];
+    let body = "";
+    const code = await runInit({
+      configPath: "/tmp/init-schedule-validation.toml",
+      isTTY: true,
+      ask: async (prompt) => {
+        if (prompt.startsWith("Vault root")) return "/tmp/vault-test";
+        if (prompt.startsWith("API base URL")) return "https://model.test/v1";
+        if (prompt.startsWith("LLM API key")) return "test-key";
+        if (prompt.startsWith("Test connection and load model list?")) return "n";
+        if (prompt.startsWith("Enable thinking mode?")) return "n";
+        if (prompt.startsWith("Research direction")) return "neural scaling laws";
+        if (prompt.startsWith("Prepare OS schedule")) return "y";
+        if (prompt.startsWith("Daily run time HH:MM")) return times.shift() ?? "09:30";
+        return "";
+      },
+      readFile: async () => { throw Object.assign(new Error("missing"), { code: "ENOENT" }); },
+      mkdir: async () => {},
+      writeFile: async (_path, text) => { body = text; },
+      stdout: { write: () => {} },
+      stderr: { write: (text) => errors.push(String(text)) },
+    });
+    expect(code).toBe(0);
+    expect(times).toEqual([]);
+    expect(errors.join(" ")).toContain("HH:MM");
+    expect(errors.join(" ")).toContain("00:00 and 23:59");
+    expect(body).toContain('on = "09:30"');
+    const loaded = await loadCliConfig({
+      configPath: "/tmp/init-schedule-validation.toml",
+      readText: async () => body,
+    });
+    expect(loaded.scheduleIntent.enabled).toBe(true);
+    expect(loaded.scheduleIntent.on).toBe("09:30");
+    expect(loaded.settings.arxiv.topics[0]?.directions).toMatchObject([
+      { text: "neural scaling laws", origin: "manual" },
+    ]);
   });
 
 });

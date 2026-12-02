@@ -95,12 +95,13 @@ it("never exposes an index path outside allowed documents and reports missing pa
 
 it("keeps layout preferences outside Vault data and restores them in another server", async () => {
   const { get, config } = await fixture();
-  const before = await get("api/preferences"); expect(before.status).toBe(200); expect(await before.json()).toEqual({ sidebarWidth: null, sidebarCollapsed: false, appearance: { theme: "light", language: "zh" } });
+  const before = await get("api/preferences"); expect(before.status).toBe(200); expect(await before.json()).toEqual({ sidebarWidth: null, sidebarCollapsed: false, fontSize: 17, appearance: { theme: "light", language: "zh" } });
   const post = (body: unknown) => get("api/preferences", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  expect((await post({ sidebarWidth: 570, sidebarCollapsed: true })).status).toBe(200);
+  expect((await post({ sidebarWidth: 570, sidebarCollapsed: true, fontSize: 20 })).status).toBe(200);
   const another = await startWorkbench({ config }); cleanup.push(another.close);
-  expect(await (await fetch(new URL("api/preferences", another.url))).json()).toEqual({ sidebarWidth: 570, sidebarCollapsed: true, appearance: { theme: "light", language: "zh" } });
+  expect(await (await fetch(new URL("api/preferences", another.url))).json()).toEqual({ sidebarWidth: 570, sidebarCollapsed: true, fontSize: 20, appearance: { theme: "light", language: "zh" } });
   expect((await post({ sidebarWidth: 9000, sidebarCollapsed: false })).status).toBe(400);
+  expect((await post({ fontSize: 99 })).status).toBe(400);
 });
 
 it("serves defaults for a damaged preferences file and lets the user save over it", async () => {
@@ -111,7 +112,7 @@ it("serves defaults for a damaged preferences file and lets the user save over i
   try {
     const read = await get("api/preferences");
     expect(read.status).toBe(200);
-    expect(await read.json()).toEqual({ sidebarWidth: null, sidebarCollapsed: false, appearance: { theme: "light", language: "zh" } });
+    expect(await read.json()).toEqual({ sidebarWidth: null, sidebarCollapsed: false, fontSize: 17, appearance: { theme: "light", language: "zh" } });
     const saved = await get("api/preferences", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sidebarWidth: 600 }) });
     expect(saved.status).toBe(200);
     expect((await (await get("api/preferences")).json()).sidebarWidth).toBe(600);

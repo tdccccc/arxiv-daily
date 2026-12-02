@@ -10,7 +10,15 @@ import {
 } from "./kv";
 import { consumeVerifyRateLimit } from "./verify-rate-limiter";
 import { sendResendEmail } from "./resend";
-import { parseJsonObject } from "./json-body";
+import {
+  BodyTooLargeError,
+  CUTOVER_ACTION_MAX_BODY_BYTES,
+  DELIVER_MAX_BODY_BYTES,
+  VERIFY_START_MAX_BODY_BYTES,
+  looksLikeJsonObject,
+  readJsonObjectWithByteLimit,
+  readTextWithByteLimit,
+} from "./json-body";
 import { deliveryKeyKind } from "./deliver-logic";
 import {
   fetchCutoverStatus,
@@ -96,8 +104,11 @@ async function verifyStart(request: Request, env: Env): Promise<Response> {
   assertSecrets(env);
   let body: { email?: string };
   try {
-    body = parseJsonObject(await request.text());
-  } catch {
+    body = await readJsonObjectWithByteLimit(request, VERIFY_START_MAX_BODY_BYTES);
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) {
+      return json({ error: "payload is too large" }, 413);
+    }
     return json({ error: "invalid JSON body" }, 400);
   }
   const email = typeof body.email === "string" ? body.email.trim() : "";
@@ -224,13 +235,14 @@ async function deliverViaGate(request: Request, env: Env): Promise<Response> {
 
   let bodyText: string;
   try {
-    bodyText = await request.text();
-  } catch {
+    bodyText = await readTextWithByteLimit(request, DELIVER_MAX_BODY_BYTES);
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) {
+      return json({ error: "delivery payload is too large" }, 413);
+    }
     return json({ error: "invalid body" }, 400);
   }
-  try {
-    parseJsonObject(bodyText);
-  } catch {
+  if (!looksLikeJsonObject(bodyText)) {
     return json({ error: "invalid JSON body" }, 400);
   }
 
@@ -314,8 +326,11 @@ async function forwardCutoverAction(
 ): Promise<Response> {
   let body: Record<string, unknown>;
   try {
-    body = parseJsonObject(await request.text());
-  } catch {
+    body = await readJsonObjectWithByteLimit(request, CUTOVER_ACTION_MAX_BODY_BYTES);
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) {
+      return json({ error: "payload is too large" }, 413);
+    }
     return json({ error: "invalid cutover action" }, 400);
   }
   if (

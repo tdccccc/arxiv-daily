@@ -678,4 +678,10 @@ describe("cancelling a run from the workbench", () => {
     expect(capture.stderr.join("")).toContain("run 2026-06-13: cancelled (cancelled by user)");
     expect(host.exit).not.toHaveBeenCalled();
   });
+
+  it("documents library propose [--new] in help USAGE", async () => {
+    const capture = captureIo();
+    expect(await runCli({ argv: ["help"], io: capture.io })).toBe(0);
+    expect(capture.stdout.join("")).toContain("arxiv-daily library propose [--new]");
+  });
 });

@@ -99,7 +99,8 @@ const USAGE = `Usage:
   arxiv-daily ui [--port PORT] [--no-open] [--frame-origin ORIGIN] [--exit-on-stdin-close]
   arxiv-daily papers [--query TEXT] [--offset N] [--limit N]
   arxiv-daily library connect PATH
-  arxiv-daily library status|prepare|scan|index|propose|directions|revoke
+  arxiv-daily library status|prepare|scan|index|directions|revoke
+  arxiv-daily library propose [--new]
   arxiv-daily library authorize --fingerprint HASH
   arxiv-daily library confirm --candidate ID --proposal-revision N
   arxiv-daily library search --query TEXT [--mode hybrid|lexical|dense] [--limit N]
@@ -133,7 +134,6 @@ export async function runCli(opts: RunCliOptions = {}): Promise<number> {
   };
   const env = { ...(opts.env ?? process.env) };
   const loadConfig = opts.loadConfig ?? loadCliConfig;
-  const buildRuntime = opts.buildRuntime ?? defaultBuildRuntime;
   const now = opts.now ?? (() => new Date());
 
   let parsed: CliCommand;
@@ -244,7 +244,12 @@ export async function runCli(opts: RunCliOptions = {}): Promise<number> {
       config = { ...config, settings: { ...config.settings, schedule: config.workbenchSchedule ?? config.settings.schedule } };
       if (!config.settings.schedule.enabled) return 0;
     }
-    const runtime = await buildRuntime(config);
+    const runtime = opts.buildRuntime
+      ? await opts.buildRuntime(config)
+      : await defaultBuildRuntime(
+          config,
+          parsed.name === "run" && parsed.mode === "scheduled" ? { onRunResult: io.onRunResult } : undefined,
+        );
     const removeSignalHandlers = installSignalHandlers(runtime.operations, io, process, opts.workbenchCancel);
     try {
       if (opts.workbenchCancel?.requested) {
@@ -611,9 +616,10 @@ export function installSignalHandlers(
 
 async function defaultBuildRuntime(
   config: CliRuntimeConfig,
+  opts?: { onRunResult?: CliIo["onRunResult"] },
 ): Promise<CliCommandRuntime> {
   const { buildCliRuntime } = await import("./runtime");
-  return buildCliRuntime(config);
+  return buildCliRuntime(config, opts);
 }
 
 if (typeof require !== "undefined" && require.main === module) {

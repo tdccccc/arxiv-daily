@@ -1,5 +1,11 @@
 import { utcDateKey } from "./crypto";
-import { parseJsonObject } from "./json-body";
+import {
+  BodyTooLargeError,
+  DELIVER_MAX_BODY_BYTES,
+  TEST_QUOTA_MAX_BODY_BYTES,
+  parseJsonObject,
+  readJsonObjectWithByteLimit,
+} from "./json-body";
 import {
   validateDeliverRequest,
   type DeliverBody,
@@ -196,8 +202,14 @@ export class DeliverGate {
 
     let body: DeliverBody;
     try {
-      body = parseJsonObject(await request.text());
-    } catch {
+      body = await readJsonObjectWithByteLimit(request, DELIVER_MAX_BODY_BYTES);
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        return Response.json(
+          { error: "delivery payload is too large" },
+          { status: 413 },
+        );
+      }
       return Response.json({ error: "invalid JSON body" }, { status: 400 });
     }
     const normalizedTo = typeof body.to === "string" ? body.to.trim().toLowerCase() : "";
@@ -803,8 +815,11 @@ async function handleTestQuotaFetch(
   }
   let body: Record<string, unknown>;
   try {
-    body = parseJsonObject(await request.text());
-  } catch {
+    body = await readJsonObjectWithByteLimit(request, TEST_QUOTA_MAX_BODY_BYTES);
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) {
+      return Response.json({ error: "payload is too large" }, { status: 413 });
+    }
     return Response.json({ error: "invalid test quota request" }, { status: 400 });
   }
   const day = body.day;

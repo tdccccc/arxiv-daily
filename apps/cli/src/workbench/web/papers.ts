@@ -59,7 +59,7 @@ export function sourceLink(url: string | null, label: string, source: string): H
   return h("a", { "data-source": source, href: url, target: "_blank", rel: "noopener noreferrer" }, `${t(label)} ↗`);
 }
 export function overview(paper: WorkbenchPaper, pending: boolean): Node[] {
-  const fields = { coreProblem: "核心问题", keyMethod: "关键方法", mainResult: "主要结果", whyRelevant: "推荐理由", limitations: "局限与待核对" };
+  const fields = { coreProblem: "研究问题", keyMethod: "方法设计", mainResult: "核心结果", whyRelevant: "研究价值", limitations: "适用边界" };
   const summary = Object.entries(fields).flatMap(([key, label]) => {
     const value = paper.summary?.[key as keyof typeof fields];
     return value ? [h("section", null, h("h2", null, t(label)), scientificBody(value))] : [];

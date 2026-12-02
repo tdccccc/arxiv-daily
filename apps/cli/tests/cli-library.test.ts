@@ -455,4 +455,32 @@ describe("CLI shared library workflow", () => {
     const bare = await f.invoke(["propose", "extra"]);
     expect(bare.code).toBe(2);
   });
+
+  it("runs library search --mode lexical without initializing embeddings even when remote embedding config is incomplete", async () => {
+    const f = await fixture({ remote: true });
+    expect((await f.invoke(["index"])).code).toBe(0);
+    const createCallsAfterIndex = f.options.createEmbedding.mock.calls.length;
+
+    const document = parseToml(await readFile(f.configPath, "utf8")) as Record<string, unknown>;
+    await writeFile(f.configPath, stringifyToml({
+      ...document,
+      embedding: { mode: "remote", base_url: "", api_key: "", model: "" },
+    }));
+    const currentConfig = await loadCliConfig({ configPath: f.configPath });
+
+    // Invoke without options.createEmbedding so any call would hit validateEmbeddingConfig and throw.
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCliLibrary(
+      currentConfig,
+      ["search", "--query", "agents", "--mode", "lexical", "--limit", "2"],
+      { stdout: { write: text => out.push(text) }, stderr: { write: text => err.push(text) } },
+      { http: f.http },
+    );
+    expect(code, err.join("")).toBe(0);
+    const matches = JSON.parse(out.join("")).matches;
+    expect(matches).toHaveLength(2);
+    expect(matches[0].rankingScoreKind).toBe("bm25");
+    expect(f.options.createEmbedding).toHaveBeenCalledTimes(createCallsAfterIndex);
+  });
 });

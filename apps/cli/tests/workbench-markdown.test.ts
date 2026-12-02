@@ -1,5 +1,10 @@
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { assembleDailySummary, DEFAULT_SETTINGS } from "@arxiv-daily/core";
 import { describe, expect, it } from "vitest";
+import { DEFAULT_CLI_SCHEDULE } from "../src/config";
+import { WorkbenchDocuments } from "../src/workbench/documents";
 import { describeMarkdown, renderInlineMarkdown, renderMarkdown } from "../src/workbench/markdown";
 
 describe("workbench Markdown reading", () => {
@@ -202,4 +207,37 @@ it("does not carry macro definitions into another formula or document", () => {
   const next = renderMarkdown(String.raw`$\privateMacro$`).html;
   expect(next).toContain("privateMacro");
   expect(next).not.toContain('<span class="mord">4</span>');
+});
+
+it("percent-encodes multi-word heading fragments in wikilinks and Markdown links instead of marking them unresolved", async () => {
+  const standalone = renderMarkdown("[[#Related Work]] · [jump](#Machine%20Learning) · [bad](#bad%0Aline)");
+  expect(standalone.html).toContain('href="#Related%20Work"');
+  expect(standalone.html).toContain('href="#Machine%20Learning"');
+  expect(standalone.html).toContain('<span class="unresolved-link">bad</span>');
+
+  const vaultRoot = await fs.mkdtemp(path.join(os.tmpdir(), "wb-fragments-"));
+  try {
+    await fs.mkdir(path.join(vaultRoot, "arxiv-daily/daily"), { recursive: true });
+    await fs.writeFile(
+      path.join(vaultRoot, "arxiv-daily/daily/2026-06-01.md"),
+      "# Daily\n\n## Machine Learning\n\n## Related Work\n\n## 方法\n\n[[2026-06-01#Machine Learning]] · [jump](2026-06-01.md#Related%20Work) · [[#Related Work]] · [[2026-06-01#Part 1: Intro]] · [方法](2026-06-01.md#方法)\n",
+    );
+    const docs = new WorkbenchDocuments({
+      settings: structuredClone(DEFAULT_SETTINGS),
+      vaultRoot,
+      cacheDir: path.join(vaultRoot, ".cache"),
+      linkStyle: "wikilink",
+      configPath: path.join(vaultRoot, "config.toml"),
+      scheduleIntent: { ...DEFAULT_CLI_SCHEDULE },
+    });
+    const rendered = await docs.document("arxiv-daily/daily/2026-06-01.md");
+    expect(rendered.html).toContain('href="?document=arxiv-daily%2Fdaily%2F2026-06-01.md#Machine%20Learning"');
+    expect(rendered.html).toContain('href="?document=arxiv-daily%2Fdaily%2F2026-06-01.md#Related%20Work"');
+    expect(rendered.html).toContain('href="#Related%20Work"');
+    expect(rendered.html).toContain('href="?document=arxiv-daily%2Fdaily%2F2026-06-01.md#Part%201:%20Intro"');
+    expect(rendered.html).toContain('href="?document=arxiv-daily%2Fdaily%2F2026-06-01.md#方法"');
+    expect(rendered.html).not.toContain("unresolved-link");
+  } finally {
+    await fs.rm(vaultRoot, { recursive: true, force: true });
+  }
 });

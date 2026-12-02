@@ -140,9 +140,15 @@ export async function runCliLibrary(config: CliRuntimeConfig, args: string[], io
       if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new CliConfigError("search limit must be 1..50");
       if (mode !== "lexical" && config.settings.embedding.mode === "remote") await context.assertAuthorized("embedding");
       const snapshot = await context.workflow.review();
-      const embedding = await context.createEmbedding(signal);
+      // BM25 needs the index identity for core compatibility checks, never a model runtime.
+      const manifest = mode === "lexical" ? await context.knowledgeBase.loadManifest() : undefined;
+      const embedding: EmbeddingModel = manifest ? {
+        modelId: manifest.modelId, dimension: manifest.dimension, prefixPolicy: "none",
+        embed: async () => { throw new Error("Lexical retrieval must not invoke embeddings"); },
+      } : await context.createEmbedding(signal);
       const matches = await searchFullTextKnowledgeBase({
         store: context.knowledgeBase, generationStore: context.generationStore, embedding,
+        ...(manifest ? { sourceManifest: manifest } : {}),
         queryText, mode: mode as "lexical" | "hybrid" | "dense", limit, maxHitsPerPaper: 3, signal,
         titles: new Map(Object.values(snapshot.catalog.papers).map(paper => [paper.paperKey, paper.title])),
         logger: context.logger,
