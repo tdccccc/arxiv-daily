@@ -48,7 +48,26 @@ describe("modernArxivResources", () => {
     "https://arxiv.org/abs/2606.12345/extra",
     "https://arxiv.org/abs/2606.12345.pdf",
     "https://arxiv.org/api/query?id_list=2606.12345",
+    "0612.1234",
+    "0001.1234",
+    "2400.12345",
+    "2413.12345",
+    "2023.00123",
+    "2024.0512",
+    "2012.0512",
+    "1412.12345",
+    "1501.1234",
+    "https://arxiv.org/abs/2023.00123",
   ])("rejects non-modern or untrusted input %j", (value) => {
     expect(modernArxivResources(value)).toBeNull();
+  });
+
+  it.each([
+    ["0704.0001", "0704.0001"],
+    ["1412.9999", "1412.9999"],
+    ["1501.00001", "1501.00001"],
+    ["2012.01234", "2012.01234"],
+  ])("accepts valid modern boundary ID %s", (input, id) => {
+    expect(modernArxivResources(input)?.id).toBe(id);
   });
 });

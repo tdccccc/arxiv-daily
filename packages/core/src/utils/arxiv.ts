@@ -60,7 +60,7 @@ export function modernArxivResources(input: string): ModernArxivResources | null
     id = pathMatch[2];
   }
 
-  if (!id) return null;
+  if (!id || !isValidModernArxivId(id)) return null;
   const canonicalId = id.toLowerCase();
   return {
     id: canonicalId,
@@ -70,4 +70,19 @@ export function modernArxivResources(input: string): ModernArxivResources | null
     sourceUrl: `https://arxiv.org/e-print/${canonicalId}`,
     atomUrl: `https://export.arxiv.org/api/query?id_list=${canonicalId}&max_results=1`,
   };
+}
+
+/**
+ * Modern arXiv identifiers use `YYMM.NNNN` (2007-04 through 2014-12) and
+ * `YYMM.NNNNN` (from 2015-01 onward), with `YY >= 07` and `01 <= MM <= 12`.
+ */
+function isValidModernArxivId(id: string): boolean {
+  const dot = id.indexOf(".");
+  if (dot !== 4) return false;
+  const yy = Number(id.slice(0, 2));
+  const mm = Number(id.slice(2, 4));
+  if (!Number.isInteger(yy) || !Number.isInteger(mm)) return false;
+  if (yy < 7 || mm < 1 || mm > 12) return false;
+  const serialLength = id.length - dot - 1;
+  return yy * 100 + mm >= 1501 ? serialLength === 5 : serialLength === 4;
 }

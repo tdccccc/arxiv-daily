@@ -2012,6 +2012,84 @@ describe("full-text indexing orchestration", () => {
     expect(findSimilar[0]!.paperKey).toBe("arxiv:2501.00001");
   });
 
+  it("does not store unclassified leading-text body prose in document or manifest abstracts", async () => {
+    const catalog = makeCatalog(
+      [],
+      [{ path: "lib/private-notes.pdf", fingerprint: fingerprint("a1") }],
+    );
+    const store = new MemoryStore();
+    const bodyText = "Confidential Q4 budget notes and internal salary deliberations without any abstract marker. ".repeat(10);
+    await indexPersonalLibraryFullText({
+      catalog,
+      source: new FakeSource(),
+      extractor: new FakeExtractor({
+        "lib/private-notes.pdf": [`Private Internal Planning Memo\n${bodyText}`],
+      }),
+      embedding: new FakeEmbedding(),
+      store,
+      now: () => new Date(NOW),
+    });
+    const key = fallbackPaperKey("lib/private-notes.pdf");
+    const document = await store.loadPaper(key);
+    expect(document?.title).toBe("Private Internal Planning Memo");
+    expect(document?.abstract).toBeUndefined();
+    expect((await store.loadManifest()).papers[key]?.abstract).toBeUndefined();
+  });
+
+  it("refuses to transmit non-paper PDFs without an Abstract marker to remote embedding endpoints", async () => {
+    const catalog = makeCatalog(
+      [{ paperKey: "arxiv:2403.19236", filePaths: ["lib/arxiv.pdf"], fingerprint: fingerprint("b1") }],
+      [
+        { path: "lib/private-notes.pdf", fingerprint: fingerprint("b2") },
+        { path: "lib/journal-paper.pdf", fingerprint: fingerprint("b3") },
+      ],
+    );
+    catalog.papers["arxiv:2403.19236"]!.abstract = "Public catalog abstract from arXiv API.";
+    const sentTexts: string[] = [];
+    const remoteEmbedding: EmbeddingModel = {
+      modelId: "remote:text-embedding-3-small:4",
+      dimension: 4,
+      prefixPolicy: "none",
+      remote: true,
+      embed: async (texts) => {
+        sentTexts.push(...texts);
+        return texts.map(() => new Float32Array([1, 0, 0, 0]));
+      },
+    };
+    const store = new MemoryStore(remoteEmbedding.modelId, remoteEmbedding.dimension);
+    const privateBody = "Top-secret grant budget and personnel review that must never leave the device. ".repeat(10);
+    const summary = await indexPersonalLibraryFullText({
+      catalog,
+      source: new FakeSource(),
+      extractor: new FakeExtractor({
+        "lib/arxiv.pdf": [`ArXiv Paper Title\n${"Unmarked page-one body prose from PDF. ".repeat(10)}`],
+        "lib/private-notes.pdf": [`Confidential Budget Memo\n${privateBody}`],
+        "lib/journal-paper.pdf": [leadingPage("Measured Galaxy Clusters", "We measure cluster mass distributions across a representative sample of nearby galaxy systems.")],
+      }),
+      embedding: remoteEmbedding,
+      store,
+      now: () => new Date(NOW),
+    });
+
+    expect(summary.indexed).toBe(2);
+    expect(summary.failed).toBe(1);
+    const privateKey = fallbackPaperKey("lib/private-notes.pdf");
+    const privateRecord = (await store.loadManifest()).papers[privateKey];
+    expect(privateRecord?.status).toBe("failed");
+    expect(privateRecord?.error).toMatch(/Abstract marker/i);
+    expect(await store.loadPaper(privateKey)).toBeNull();
+
+    // Neither the private PDF's title nor its body prose was sent remotely.
+    expect(sentTexts.join("\n")).not.toContain("Confidential Budget Memo");
+    expect(sentTexts.join("\n")).not.toContain("Top-secret grant budget");
+    // The arXiv paper without a PDF Abstract marker used its public arXiv catalog
+    // abstract instead of raw page-1 PDF body text.
+    expect(sentTexts.join("\n")).not.toContain("Unmarked page-one body prose");
+    expect(sentTexts.join("\n")).toContain("Public catalog abstract from arXiv API.");
+    // The real non-arXiv paper with an Abstract marker indexed cleanly.
+    expect(sentTexts.join("\n")).toContain("We measure cluster mass distributions");
+  });
+
   it("searches an empty knowledge base to an empty result", async () => {
     const store = new MemoryStore();
     const matches = await searchFullTextKnowledgeBase({

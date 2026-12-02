@@ -172,7 +172,9 @@ export function libraryRowPresentation(input: LibraryRowInput): LibraryRowPresen
     : input.lastRun ? ` ${lastIndexedSentence(input.lastRun)}` : "";
   return {
     description: `${next.description}${trace}`,
-    ...(!input.lastRun?.papers || input.preparationError ? { primary: { label: "Retry preparation", disabled: false } } : {}),
+    ...(!input.lastRun?.papers || input.preparationError || next.remoteConsentPending
+      ? { primary: { label: "Retry preparation", disabled: false } }
+      : {}),
     chooseFolder: { label: chooseFolderLabel, disabled: false },
     ...(input.status.kind === "authorized"
       ? { revoke: { label: "Revoke", disabled: false } }
@@ -399,7 +401,9 @@ export function buildLibraryInventoryPreview(
           ? "Symbolic link"
           : entry.ignoredReason === "unsafe-name"
             ? "Unsupported name (backslash or drive-letter prefix); rename it to include it"
-            : "Unsupported filesystem entry",
+            : entry.ignoredReason === "permission-denied"
+              ? "Permission denied"
+              : "Unsupported filesystem entry",
       });
       continue;
     }

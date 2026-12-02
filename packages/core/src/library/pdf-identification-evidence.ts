@@ -21,11 +21,18 @@ import {
   modernArxivIdFromText,
 } from "./pdf-text-utils";
 
+export type PdfArxivIdSource = "info-dict" | "stream-header" | "xmp";
+
 export interface PdfIdentificationEvidence {
-  /** Canonical arXiv ID found in the PDF (content-stream header or XMP). */
+  /** Canonical arXiv ID found in the PDF (Info dict, content-stream header, or XMP). */
   arxivId?: string;
   /** Usable document title (decoded and filtered) or undefined. */
   title?: string;
+}
+
+export interface PdfIdentificationEvidenceWithSource extends PdfIdentificationEvidence {
+  /** Where `arxivId` was found, in trust order: Info dict outranks stream headers and XMP. */
+  arxivIdSource?: PdfArxivIdSource;
 }
 
 /**
@@ -36,8 +43,10 @@ export interface PdfIdentificationEvidence {
  * 4 — a title search answers with the Atom entry's own id (earlier versions could
  * take an id cited in its summary or comment), IDs are taken in text order, and a
  * stream that inflates past 2 MiB is dropped (8 MiB before).
+ * 5 — authoritative Info-dict `/arXivID` is trusted without an external title
+ * search, and non-arXiv PDF titles are not queried externally without opt-in.
  */
-export const PDF_IDENTIFICATION_EVIDENCE_VERSION = 4 as const;
+export const PDF_IDENTIFICATION_EVIDENCE_VERSION = 5 as const;
 
 const META_REGION_BYTES = 256 * 1024;
 const STREAM_REGEX = /(?:\r?\n)stream\r?\n/g;
@@ -55,6 +64,14 @@ const TITLE_MIN_LENGTH = 10;
 const TITLE_MAX_LENGTH = 300;
 
 export function extractPdfIdentificationEvidence(bytes: Uint8Array): PdfIdentificationEvidence {
+  const { arxivId, title } = extractPdfIdentificationEvidenceWithSource(bytes);
+  const evidence: PdfIdentificationEvidence = {};
+  if (arxivId) evidence.arxivId = arxivId;
+  if (title) evidence.title = title;
+  return evidence;
+}
+
+export function extractPdfIdentificationEvidenceWithSource(bytes: Uint8Array): PdfIdentificationEvidenceWithSource {
   if (bytes.length === 0) return {};
   const latin = latin1Decode(bytes);
   if (!latin.startsWith("%PDF")) return {};
@@ -70,13 +87,24 @@ export function extractPdfIdentificationEvidence(bytes: Uint8Array): PdfIdentifi
   // otherwise misidentify the file. Stream headers (arXiv page headers) come
   // next, then XMP identifiers.
   const headerText = streamTexts.map((text) => text.slice(0, STREAM_TEXT_PREFIX_CHARS)).join("\n");
-  const arxivId = infoDictArxivId(latin)
-    ?? extractArxivIdsFromText(headerText)[0]?.canonicalId
-    ?? xmpArxivId(inflated.join("\n"));
+  const fromInfoDict = infoDictArxivId(latin);
+  const fromStreamHeader = fromInfoDict ? undefined : extractArxivIdsFromText(headerText)[0]?.canonicalId;
+  const fromXmp = (fromInfoDict || fromStreamHeader) ? undefined : xmpArxivId(inflated.join("\n"));
+  const arxivId = fromInfoDict ?? fromStreamHeader ?? fromXmp;
+  const arxivIdSource: PdfArxivIdSource | undefined = fromInfoDict
+    ? "info-dict"
+    : fromStreamHeader
+      ? "stream-header"
+      : fromXmp
+        ? "xmp"
+        : undefined;
 
   const title = findUsableTitle(latin, inflated.join("\n"));
-  const evidence: PdfIdentificationEvidence = {};
-  if (arxivId) evidence.arxivId = arxivId;
+  const evidence: PdfIdentificationEvidenceWithSource = {};
+  if (arxivId) {
+    evidence.arxivId = arxivId;
+    if (arxivIdSource) evidence.arxivIdSource = arxivIdSource;
+  }
   if (title) evidence.title = title;
   return evidence;
 }

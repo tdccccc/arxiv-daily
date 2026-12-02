@@ -84,7 +84,12 @@ export function listUnaccountedLibraryPapers(input: {
   return selectLibraryScanCandidates(manifest)
     .filter(({ paperKey, mergedPaperKeys }) =>
       !accounted.has(paperKey) && !mergedPaperKeys.some((key) => accounted.has(key)))
-    .filter(({ paperKey }) => !catalog || catalog.papers[paperKey] !== undefined || Boolean(manifest.papers[paperKey]?.title))
+    .filter(({ paperKey }) => {
+      if (!catalog || catalog.papers[paperKey] !== undefined) return true;
+      const record = manifest.papers[paperKey];
+      if (!record?.title?.trim()) return false;
+      return !paperKey.startsWith("file:") || Boolean(record.abstract?.trim());
+    })
     .map(({ paperKey }) => paperKey);
 }
 

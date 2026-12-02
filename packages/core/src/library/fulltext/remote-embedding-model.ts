@@ -107,6 +107,7 @@ export function createRemoteEmbeddingModel(
     // OpenAI-compatible models embed plain text; the e5 query/passage
     // prefixes would add asymmetric noise.
     prefixPolicy: "none",
+    remote: true,
     async embed(
       texts: readonly string[],
       embedOptions?: EmbeddingOptions,

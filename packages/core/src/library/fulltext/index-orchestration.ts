@@ -29,7 +29,7 @@ import {
   type FullTextPaperKnowledgeRecord,
 } from "./knowledge-base";
 import type { EmbeddingModel, PdfExtractionResult, PdfTextExtractor } from "./ports";
-import { applyEmbeddingPrefix } from "./ports";
+import { applyEmbeddingPrefix, isRemoteEmbeddingModel } from "./ports";
 import { CHUNK_DERIVATION_VERSIONS, type EvidenceDerivation } from "./evidence-chunk";
 import { FullTextKnowledgeBaseStoreError } from "./knowledge-base-store";
 import { searchKnowledgeBase, type KnowledgeBasePaperMatch } from "./retrieval";
@@ -39,7 +39,7 @@ import { limitBm25QueryTerms, searchGenerationBm25 } from "./generation-bm25-ind
 import { FullTextGenerationIndexStoreError, type FullTextGenerationIndexStore } from "./generation-index-store";
 import { searchGenerationDense } from "./retrieval";
 import { extractTitleFromFirstPage } from "./title-extraction";
-import { extractAbstractFromPages, MAX_LEADING_PAGES } from "./abstract-extraction";
+import { extractAbstractFromPages, isVerifiedAbstractRoute, MAX_LEADING_PAGES } from "./abstract-extraction";
 import { setTimer } from "../../utils/timers";
 
 export interface FullTextIndexPaperOutcome {
@@ -256,7 +256,9 @@ export async function indexPersonalLibraryFullText(
     // the committed manifest until the complete run passes its final guard.
     if (!repairRequired) {
       try {
-        const staged = await store.loadPaper(paperKey, next);
+        const staged = store.loadStagedPaper
+          ? await store.loadStagedPaper(paperKey, next)
+          : await store.loadPaper(paperKey, next);
         if (staged && staged.paperKey === paperKey
           && staged.modelId === embedding.modelId && staged.dimension === embedding.dimension
           && staged.titleVersion === TITLE_EXTRACTION_VERSION
@@ -365,6 +367,8 @@ export async function indexPersonalLibraryFullText(
         filePaths: unit.filePaths,
         observationFingerprints,
         contentHash: unit.contentHash,
+        fallback: unit.fallback,
+        catalogAbstract: catalog.papers[paperKey]?.abstract,
         source,
         extractor: input.extractor,
         embedding,
@@ -431,6 +435,7 @@ export async function indexPersonalLibraryFullText(
   }
   throwIfCancelled(input.signal);
   await input.beforeManifestCommit?.();
+  throwIfCancelled(input.signal);
   const saved = await store.replaceManifest(next, loaded.revision);
   for (const paperKey of keysToRemoveAfterCommit) {
     await discardOrphanedPaperDocument(store, paperKey, log);
@@ -461,8 +466,11 @@ export async function indexPersonalLibraryFullText(
  *
  * 9 — abstracts joined the document so a fallback paper can be proposed on its
  * own evidence; 8 stored a title alone.
+ * 10 — only verified marker/dated abstracts are stored on documents and
+ * manifests (never unclassified leading-text page-1 body prose), enforcing
+ * ADR 0004 §7 and ADR 0013 §0.5.0.
  */
-export const TITLE_EXTRACTION_VERSION = 9 as const;
+export const TITLE_EXTRACTION_VERSION = 10 as const;
 
 /**
  * Index units: catalog papers plus unresolved or metadata-failed files keyed by SHA-256 of the
@@ -595,6 +603,8 @@ async function buildPaperDocument(input: {
   filePaths: readonly string[];
   observationFingerprints: readonly string[];
   contentHash?: string;
+  fallback: boolean;
+  catalogAbstract?: string;
   source: ScopedLibrarySource;
   extractor: PdfTextExtractor;
   embedding: EmbeddingModel;
@@ -609,12 +619,28 @@ async function buildPaperDocument(input: {
   const { extraction, derivation } = await extractIndexPages(input, new Uint8Array(bytes));
   const pages = extraction.pages;
   const title = extractTitleFromFirstPage(pages, extraction.layout, extraction.metadataTitle) ?? undefined;
-  const { abstract } = extractAbstractFromPages(pages);
+  const isRemote = isRemoteEmbeddingModel(input.embedding);
+  const extracted = extractAbstractFromPages(pages, { allowLeadingTextFallback: !isRemote });
+  const verifiedAbstract = isVerifiedAbstractRoute(extracted.route) && extracted.abstract
+    ? extracted.abstract
+    : undefined;
+  // ADR 0004 §7 & ADR 0013 §0.5.0: never transmit arbitrary page-1 body text of
+  // non-paper PDFs (files with no arXiv identity and no Abstract/(Dated:) marker)
+  // to remote embedding endpoints under "titles and abstracts" consent.
+  if (isRemote && input.fallback && !verifiedAbstract) {
+    throw new Error(
+      "skipped for remote embedding: PDF has no Abstract marker (non-paper body text is not transmitted remotely)",
+    );
+  }
+  const catalogAbstract = !input.fallback ? input.catalogAbstract?.trim() || undefined : undefined;
+  const embeddingAbstract = isRemote
+    ? (verifiedAbstract ?? catalogAbstract)
+    : (extracted.abstract || undefined);
   // Title and abstract are what the index covers (ADR 0013). They go in as one
   // text so the existing chunker produces the one or two chunks the phase
   // promises, rather than a second chunking path that would need its own
   // identity and overlap rules.
-  const indexedText = [title, abstract].filter((part) => part !== undefined && part !== "").join("\n\n");
+  const indexedText = [title, embeddingAbstract].filter((part) => part !== undefined && part !== "").join("\n\n");
   // A paper with no title and no abstract has nothing to embed. Storing it
   // ready with zero chunks would put a record in the manifest that search can
   // never match while reporting nothing wrong; failing it is visible in the run
@@ -663,7 +689,10 @@ async function buildPaperDocument(input: {
     textHash,
     contentHash: input.contentHash,
     title,
-    abstract: abstract === "" ? undefined : abstract,
+    // Only verified marker/dated abstracts are stored on the paper document and
+    // manifest so unclassified page-1 body prose from local indexing can never
+    // leak into remote direction generation or preview endpoints.
+    abstract: verifiedAbstract,
     titleVersion: TITLE_EXTRACTION_VERSION,
     filePaths: [...filePaths],
     observationFingerprints: [...observationFingerprints],
@@ -697,9 +726,12 @@ async function rebindFallbackDocument(input: {
     title = extractTitleFromFirstPage(extraction.pages, extraction.layout, extraction.metadataTitle) ?? undefined;
     // The refresh already parsed the pages the abstract lives on, so it costs
     // nothing extra here and it is the only way a document indexed before
-    // abstracts were stored ever gets one.
-    const refreshed = extractAbstractFromPages(extraction.pages).abstract;
-    abstract = refreshed === "" ? undefined : refreshed;
+    // abstracts were stored ever gets one. Only verified marker/dated abstracts
+    // are persisted (never unclassified leading-text body prose).
+    const refreshed = extractAbstractFromPages(extraction.pages, { allowLeadingTextFallback: false });
+    abstract = isVerifiedAbstractRoute(refreshed.route) && refreshed.abstract
+      ? refreshed.abstract
+      : undefined;
   }
   return {
     ...input.document,

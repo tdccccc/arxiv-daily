@@ -139,6 +139,12 @@ export interface FullTextKnowledgeBaseStore {
   replaceManifest(next: FullTextKnowledgeBaseManifest, expectedRevision: number): Promise<FullTextKnowledgeBaseManifest>;
   /** Bind reads to a captured manifest when a later model may become current. */
   loadPaper(paperKey: string, manifest?: FullTextKnowledgeBaseManifest): Promise<FullTextPaperDocument | null>;
+  /**
+   * Load the latest uncommitted staged paper document for `paperKey` under
+   * `manifest`'s model/dimension when resuming an interrupted run. Optional;
+   * callers fall back to `loadPaper(paperKey, manifest)`.
+   */
+  loadStagedPaper?(paperKey: string, manifest: FullTextKnowledgeBaseManifest): Promise<FullTextPaperDocument | null>;
   savePaper(document: FullTextPaperDocument): Promise<void>;
   removePaper(paperKey: string): Promise<void>;
   /** Delete the whole knowledge base for this scope/identification (rebuild path). */

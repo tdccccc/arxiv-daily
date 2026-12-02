@@ -73,6 +73,12 @@ describe("identifyModernArxivIdFromFilename", () => {
     ["2608.00001.pdf", "2608.00001"],
     ["papers/arxiv-2608.00001v3-final.PDF", "2608.00001"],
     ["papers/[2608.12345] title.pdf", "2608.12345"],
+    ["0704.0001.pdf", "0704.0001"],
+    ["1412.9999.pdf", "1412.9999"],
+    ["1501.00001.pdf", "1501.00001"],
+    ["2012.01234.pdf", "2012.01234"],
+    ["10.48550_arXiv.2401.12345.pdf", "2401.12345"],
+    ["arXiv.2401.12345.pdf", "2401.12345"],
   ])("identifies %s", (path, expected) => {
     expect(identifyModernArxivIdFromFilename(path)).toBe(expected);
   });
@@ -84,8 +90,38 @@ describe("identifyModernArxivIdFromFilename", () => {
     "2608.00001version.pdf",
     "2608.00001v2v3.pdf",
     "x12608.00001.pdf",
+    "10.1109_CVPR52729.2023.00123.pdf",
+    "10.1109_CVPR.2012.01234.pdf",
+    "10.1145_3544548.2012.01234.pdf",
+    "CVPR.2012.01234.pdf",
+    "report_2024.0512.pdf",
+    "report_2012.0512.pdf",
+    "notes_0612.1234.pdf",
+    "notes_2413.12345.pdf",
+    "paper_2012.01234.01.pdf",
   ])("leaves %s unresolved", (path) => {
     expect(identifyModernArxivIdFromFilename(path)).toBeNull();
+  });
+
+  it("falls through to content identification for DOI-named PDFs instead of attaching an unrelated arXiv ID", async () => {
+    const identifyFile = { version: 1, identify: vi.fn(async () => null) };
+    const metadataResolver = resolver([metadata("2012.01234")]);
+    const result = await reconcilePersonalLibraryCatalog({
+      current: emptyCatalog(),
+      inventory: {
+        entries: [file("10.1109_CVPR.2012.01234.pdf"), file("report_2024.0512.pdf")],
+        truncated: false,
+      },
+      eligibleExtensions: [".pdf"],
+      resolver: metadataResolver,
+      identifyFile,
+      now,
+    });
+    expect(identifyFile.identify).toHaveBeenCalledTimes(2);
+    expect(metadataResolver.resolve).not.toHaveBeenCalled();
+    expect(result.catalog.files["10.1109_CVPR.2012.01234.pdf"]?.status).toBe("unresolved");
+    expect(result.catalog.files["report_2024.0512.pdf"]?.status).toBe("unresolved");
+    expect(result.catalog.papers).toEqual({});
   });
 });
 

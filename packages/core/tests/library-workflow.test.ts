@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
+import { deflate } from "pako";
 import type { StorageAdapter } from "../src/core/adapters";
 import type { DocumentParser } from "../src/documents/parsed-document";
 import type { EmbeddingModel } from "../src/library/fulltext/ports";
 import { FullTextGenerationIndexStore } from "../src/library/fulltext/generation-index-store";
 import { FullTextKnowledgeBaseFileStore } from "../src/library/fulltext/knowledge-base-store";
 import { LibraryWorkflow, type LibraryTopicSettingsSnapshot, type LibraryWorkflowOptions } from "../src/library/library-workflow";
-import { createLibraryConnection } from "../src/library/library-connection";
+import { authorizeLibraryConnection, createLibraryConnection } from "../src/library/library-connection";
 import { decodePersonalLibraryCatalog, PersonalLibraryCatalogStore } from "../src/library/personal-library-catalog";
 import { accountedPaperKeysOf, decodePersonalLibraryDirectionProposal } from "../src/library/personal-library-interest-profile";
 import { PersonalLibraryDirectionProposalStore } from "../src/library/personal-library-proposal-store";
@@ -308,11 +309,21 @@ describe("shared LibraryWorkflow", () => {
     expect(lookup).toHaveBeenCalledTimes(2);
   });
 
-  it("identifies a renamed large PDF with bounded reads and the independent title witness", async () => {
-    const f = fixture();
+  it("identifies a renamed large PDF with bounded reads and the independent title witness when authorized", async () => {
+    const authorizedConnection = authorizeLibraryConnection(
+      createLibraryConnection("/readonly/papers", "1:42"),
+      { llmBaseUrl: "https://api.example/v1" },
+      new Date("2026-10-01T12:00:00.000Z"),
+    );
+    const f = fixture({ connection: authorizedConnection });
     f.documents.clear();
+    const compressed = deflate("(arXiv:2610.00001v1 [cs.AI] 1 Oct 2026) Tj");
+    const prefix = new TextEncoder().encode(`%PDF-1.4\n1 0 obj\n<< /Length ${compressed.length} /Filter /FlateDecode >>\nstream\n`);
+    const suffix = new TextEncoder().encode("\nendstream\nendobj\n2 0 obj\n<< /Title (Reliable Scientific Agents With Evidence) >>\nendobj\n");
     const pdf = new Uint8Array(10 * 1024 * 1024);
-    pdf.set(new TextEncoder().encode("%PDF-1.4\n1 0 obj\n<< /arXivID (https://arxiv.org/abs/2610.00001v1) /Title (Reliable Scientific Agents With Evidence) >>\nendobj\n"));
+    pdf.set(prefix, 0);
+    pdf.set(compressed, prefix.length);
+    pdf.set(suffix, prefix.length + compressed.length);
     f.documents.set("renamed.pdf", pdf);
     vi.mocked(f.options.http.request).mockResolvedValue({ status: 200, headers: {}, bodyText: "<feed><entry><id>https://arxiv.org/abs/2610.00002</id><title>Reliable Scientific Agents With Evidence</title></entry></feed>" });
     const catalog = await f.workflow.scan();
@@ -321,6 +332,21 @@ describe("shared LibraryWorkflow", () => {
     expect(f.options.source.readBinary).toHaveBeenCalledWith("renamed.pdf", expect.objectContaining({ start: 0, end: PDF_IDENTIFICATION_HEAD_BYTES }));
     expect(f.options.source.readBinary).toHaveBeenCalledWith("renamed.pdf", expect.objectContaining({ start: pdf.length - PDF_IDENTIFICATION_TAIL_BYTES, end: pdf.length }));
     expect(f.parser.parse).not.toHaveBeenCalled();
+  });
+
+  it("trusts an Info-dict /arXivID without querying arXiv by title", async () => {
+    const authorizedConnection = authorizeLibraryConnection(
+      createLibraryConnection("/readonly/papers", "1:42"),
+      { llmBaseUrl: "https://api.example/v1" },
+      new Date("2026-10-01T12:00:00.000Z"),
+    );
+    const f = fixture({ connection: authorizedConnection });
+    f.documents.clear();
+    const pdf = new TextEncoder().encode("%PDF-1.4\n1 0 obj\n<< /arXivID (https://arxiv.org/abs/2610.00001v1) /Title (Reliable Scientific Agents With Evidence) >>\nendobj\n");
+    f.documents.set("renamed.pdf", pdf);
+    const catalog = await f.workflow.scan();
+    expect(catalog.files["renamed.pdf"]).toMatchObject({ status: "ready", arxivId: "2610.00001" });
+    expect(f.options.http.request).not.toHaveBeenCalled();
   });
 
   describe("entries whose names the catalog cannot hold", () => {
@@ -374,14 +400,40 @@ describe("shared LibraryWorkflow", () => {
 
   describe("a PDF whose name carries no id and whose title is searched on arXiv", () => {
     const title = "Reliable Scientific Agents With Evidence";
-    const withTitle = () => {
-      const f = fixture();
+    const authorizedConnection = () => authorizeLibraryConnection(
+      createLibraryConnection("/readonly/papers", "1:42"),
+      { llmBaseUrl: "https://api.example/v1" },
+      new Date("2026-10-01T12:00:00.000Z"),
+    );
+    const withTitle = (overrides: Partial<LibraryWorkflowOptions> = {}) => {
+      const f = fixture({ connection: authorizedConnection(), ...overrides });
       f.documents.clear();
       f.documents.set("renamed.pdf", new TextEncoder().encode(`%PDF-1.4\n1 0 obj\n<< /Title (${title}) >>\nendobj\n`));
       return f;
     };
     const feed = (...entries: string[]) => ({ status: 200, headers: {}, bodyText: `<feed>${entries.join("")}</feed>` });
     const found = feed(`<entry><id>https://arxiv.org/abs/2610.00002</id><title>${title}</title></entry>`);
+
+    it("does not leak private PDF titles during an unconsented local scan, and re-identifies once authorized", async () => {
+      await resetArxivRequestCoordinatorForTests();
+      const unconsented = withTitle({ connection: createLibraryConnection("/readonly/papers", "1:42") });
+      const request = vi.mocked(unconsented.options.http.request);
+      request.mockResolvedValue(found);
+
+      const localScan = await unconsented.workflow.scan();
+      expect(localScan.files["renamed.pdf"]).toMatchObject({ status: "unresolved" });
+      expect(request).not.toHaveBeenCalled();
+
+      // Once remote authorization is granted, scanning re-evaluates the previously
+      // skipped file automatically because the identifier version advances.
+      const authorizedWorkflow = new LibraryWorkflow({
+        ...unconsented.options,
+        connection: authorizedConnection(),
+      });
+      const authorizedScan = await authorizedWorkflow.scan();
+      expect(authorizedScan.files["renamed.pdf"]).toMatchObject({ status: "ready", arxivId: "2610.00002" });
+      expect(request).toHaveBeenCalledTimes(1);
+    });
 
     it("is identified by the next scan after a failed lookup, and then left alone", async () => {
       await resetArxivRequestCoordinatorForTests();

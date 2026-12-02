@@ -180,21 +180,25 @@ describe("listUnaccountedLibraryPapers", () => {
     expect(listUnaccountedLibraryPapers({ manifest, proposal: proposalOf(window) })).toEqual([]);
   });
   it("leaves out papers the scan cannot use when the catalog is given", () => {
-    // A file with neither catalog metadata nor an indexed title makes a scan fail
-    // with catalog-invalid, so counting it would nudge towards an update that errors.
+    // A file without catalog metadata needs both an indexed title and a verified
+    // abstract (ADR 0004 §7); counting titleless or non-paper PDFs would nudge
+    // towards an update that skips or fails on them.
     const usable = fileKey(20);
     const unusable = fileKey(21);
+    const nonPaperNoAbstract = fileKey(22);
     const inCatalog = arxivKey("2611", 4);
     const missingFromCatalog = arxivKey("2611", 5);
     const manifest = manifestOf([
       ...known.map((key) => record(key)),
-      record(usable, { title: "A usable local report" }), record(unusable),
+      record(usable, { title: "A usable local report", abstract: "Verified abstract of a local paper." }),
+      record(unusable),
+      record(nonPaperNoAbstract, { title: "Private meeting notes without an abstract" }),
       record(inCatalog), record(missingFromCatalog),
     ]);
     const catalog = { papers: { [inCatalog]: {} } as never };
     expect(listUnaccountedLibraryPapers({ manifest, proposal: proposalOf(known), catalog })).toEqual([inCatalog, usable]);
     // Without the catalog nothing can be judged, so the older behavior is unchanged.
-    expect(listUnaccountedLibraryPapers({ manifest, proposal: proposalOf(known) })).toHaveLength(4);
+    expect(listUnaccountedLibraryPapers({ manifest, proposal: proposalOf(known) })).toHaveLength(5);
   });
 });
 

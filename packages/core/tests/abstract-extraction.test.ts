@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   extractAbstractFromPages,
+  isVerifiedAbstractRoute,
   MAX_ABSTRACT_CHARS,
 } from "../src/library/fulltext/abstract-extraction";
 
@@ -171,9 +172,26 @@ describe("extractAbstractFromPages", () => {
 ${"An unstructured page of running prose that carries no abstract marker at all. ".repeat(20)}`;
     const result = extractAbstractFromPages([page]);
     expect(result.route).toBe("leading-text");
+    expect(isVerifiedAbstractRoute(result.route)).toBe(false);
     expect(result.abstract).toBeTruthy();
     // The fallback is bounded — never the whole page.
     expect(result.abstract!.length).toBeLessThanOrEqual(MAX_ABSTRACT_CHARS);
+  });
+
+  it("refuses leading-text body prose when allowLeadingTextFallback is false while keeping verified markers", () => {
+    const privateDoc = `Confidential Grant Budget 2026
+${"Private salary and budget breakdown that has no abstract marker anywhere on the page. ".repeat(10)}`;
+    expect(extractAbstractFromPages([privateDoc], { allowLeadingTextFallback: false })).toEqual({ route: "none" });
+
+    const withAbstract = extractAbstractFromPages([AANDA_UPPERCASE_MARKER], { allowLeadingTextFallback: false });
+    expect(withAbstract.route).toBe("marker");
+    expect(isVerifiedAbstractRoute(withAbstract.route)).toBe(true);
+    expect(withAbstract.abstract).toMatch(/^We investigate the regularity/);
+
+    const revtex = extractAbstractFromPages([REVTEX_NO_MARKER], { allowLeadingTextFallback: false });
+    expect(revtex.route).toBe("dated");
+    expect(isVerifiedAbstractRoute(revtex.route)).toBe(true);
+    expect(revtex.abstract).toMatch(/^With the advent of next-generation surveys/);
   });
 
   it("bounds every route, so one odd layout cannot restore full-text volume", () => {
