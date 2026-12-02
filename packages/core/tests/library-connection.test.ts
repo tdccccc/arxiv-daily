@@ -19,6 +19,21 @@ describe("library connection endpoint disclosure", () => {
       "https://example.com/v1?token=%5Bredacted%5D&after=%5Bredacted%5D",
     );
   });
+
+  it("discloses /v1/messages for native Anthropic and preserves query parameters on embedding endpoints", () => {
+    const connection = createLibraryConnection("/papers", "1:2");
+    const disclosure = libraryAuthorizationDisclosure(connection, {
+      llmBaseUrl: "https://api.anthropic.com/v1",
+      embeddingEndpoint: {
+        baseUrl: "https://my-resource.openai.azure.com/openai/deployments/embed?api-version=2024-02-01",
+      },
+    });
+
+    expect(disclosure.endpoint).toBe("https://api.anthropic.com/v1/messages");
+    expect(disclosure.embeddingEndpoint).toBe(
+      "https://my-resource.openai.azure.com/openai/deployments/embed/embeddings?api-version=%5Bredacted%5D",
+    );
+  });
 });
 
 describe("library inventory preview", () => {

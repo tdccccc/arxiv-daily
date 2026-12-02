@@ -133,6 +133,16 @@ describe("full-text paper document serialization", () => {
     expect(decodeFullTextPaperDocument(value)).toBeNull();
   });
 
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+    "rejects decoded float32 vectors containing %s",
+    (badValue) => {
+      const poisoned = makeDocument();
+      poisoned.vectors = new Float32Array([0.5, badValue, 0.25, 0, 1, 0, 0, 0]);
+      const value = JSON.parse(serializeFullTextPaperDocument(poisoned));
+      expect(decodeFullTextPaperDocument(value)).toBeNull();
+    },
+  );
+
   it("promotes a v1 paper without inventing an end page or re-embedding", () => {
     const value = JSON.parse(serializeFullTextPaperDocument(makeDocument()));
     value.schemaVersion = 1;

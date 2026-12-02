@@ -178,6 +178,18 @@ ${"An unstructured page of running prose that carries no abstract marker at all.
     expect(result.abstract!.length).toBeLessThanOrEqual(MAX_ABSTRACT_CHARS);
   });
 
+  it("scans page 2 when page 1 is a sparse cover page (< 40 chars) and fallback prose is allowed", () => {
+    const coverPage = "COVER 2026";
+    const page2 = "We study large-scale structure formation across wide-field galaxy surveys using simulation-calibrated weak lensing measurements. ".repeat(4);
+    const result = extractAbstractFromPages([coverPage, page2]);
+    expect(result.route).toBe("leading-text");
+    expect(result.abstract).toContain("large-scale structure formation");
+    // Still blocked when fallback prose is disallowed (remote embedding privacy boundary).
+    expect(extractAbstractFromPages([coverPage, page2], { allowLeadingTextFallback: false })).toEqual({
+      route: "none",
+    });
+  });
+
   it("refuses leading-text body prose when allowLeadingTextFallback is false while keeping verified markers", () => {
     const privateDoc = `Confidential Grant Budget 2026
 ${"Private salary and budget breakdown that has no abstract marker anywhere on the page. ".repeat(10)}`;

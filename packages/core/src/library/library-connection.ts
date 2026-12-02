@@ -1,6 +1,7 @@
-import { buildChatCompletionsUrl } from "../llm/client";
+import { buildLlmRequestUrl } from "../llm/client";
 import { buildCheckpointEndpointDigest } from "../services/daily-summary-checkpoint-store";
 import { sha256Hex } from "../utils/digest";
+import { buildEmbeddingsUrl } from "./fulltext/remote-embedding-model";
 import type { LibraryInventory } from "./scoped-library-source";
 
 export const LIBRARY_CONNECTION_SCHEMA_VERSION = 1 as const;
@@ -421,16 +422,17 @@ export function buildLibraryInventoryPreview(
 }
 
 function displayChatEndpoint(baseUrl: string): string {
-  return redactEndpoint(buildChatCompletionsUrl(baseUrl));
+  return redactEndpoint(buildLlmRequestUrl({ provider: "custom", baseUrl }));
 }
 
 /**
  * The URL remote embedding actually posts titles and abstracts to (`{baseUrl}/embeddings`,
+ * preserving any query parameters such as Azure OpenAI `?api-version=...`,
  * see `createRemoteEmbeddingModel`). Disclosing the chat-completions URL here
  * would name a destination nothing is ever sent to.
  */
 function displayEmbeddingsEndpoint(baseUrl: string): string {
-  return redactEndpoint(`${baseUrl.trim().replace(/\/+$/, "")}/embeddings`);
+  return redactEndpoint(buildEmbeddingsUrl(baseUrl));
 }
 
 function redactEndpoint(effectiveUrl: string): string {

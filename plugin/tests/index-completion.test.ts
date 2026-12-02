@@ -111,7 +111,7 @@ describe("describeFullTextIndexCompletion", () => {
         libraryContext: libraryContext({ totalFiles: 0 }),
       });
       expect(text).toBe(
-        "no PDFs found in the personal library folder. Add PDFs to the folder, then use Scan library before building the index again.",
+        "no PDFs found in the personal library folder. Add PDFs to the folder, then use Scan personal library folder (rebuild catalog) before building the index again.",
       );
     });
 

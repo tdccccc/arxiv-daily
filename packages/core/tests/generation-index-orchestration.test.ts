@@ -781,4 +781,62 @@ describe("full-text generation production orchestration", () => {
     })).rejects.toMatchObject({ code: "corrupt-or-unreadable" });
     expect(source.loadPaper).not.toHaveBeenCalled();
   });
+
+  it("cleans up spooled build objects when stageAndPromote rejects early before consuming objects", async () => {
+    const source = mutableSource([paper("paper:alpha", "alpha content", [1, 0])]);
+    const memory = memoryStorage();
+    const generations = new FullTextGenerationIndexStore(
+      memory.storage, DEFAULT_SETTINGS.output, SCOPE, IDENTIFICATION,
+    );
+    vi.spyOn(generations, "stageAndPromote").mockRejectedValueOnce(
+      new FullTextGenerationIndexStoreError("maintenance active", "busy"),
+    );
+
+    await expect(synchronizeFullTextGenerationIndex(
+      syncInput(source.store, generations, memory.storage, writer("early-reject")),
+    )).rejects.toMatchObject({ code: "busy" });
+
+    const remainingSpoolFiles = [
+      ...memory.text.keys(),
+      ...memory.binary.keys(),
+    ].filter((path) => path.includes("/spool/"));
+    expect(remainingSpoolFiles).toEqual([]);
+  });
+
+  it("allows lexical-only search on an opened generation even when the configured embedding model changed", async () => {
+    const source = mutableSource([paper("paper:alpha", "rarelexeme astronomy survey", [1, 0])]);
+    const memory = memoryStorage();
+    const generations = new FullTextGenerationIndexStore(
+      memory.storage, DEFAULT_SETTINGS.output, SCOPE, IDENTIFICATION,
+    );
+    await synchronizeFullTextGenerationIndex(
+      syncInput(source.store, generations, memory.storage, writer("lexical-model-mismatch")),
+    );
+
+    const embed = vi.fn(async () => [new Float32Array([1, 0])]);
+    const mismatchedModel: EmbeddingModel = {
+      modelId: "different-model",
+      dimension: 4,
+      prefixPolicy: "none",
+      embed,
+    };
+
+    const matches = await searchFullTextKnowledgeBase({
+      store: source.store,
+      generationStore: generations,
+      embedding: mismatchedModel,
+      queryText: "rarelexeme",
+      mode: "lexical",
+    });
+    expect(matches).toMatchObject([{ paperKey: "paper:alpha" }]);
+    expect(embed).not.toHaveBeenCalled();
+
+    await expect(searchFullTextKnowledgeBase({
+      store: source.store,
+      generationStore: generations,
+      embedding: mismatchedModel,
+      queryText: "rarelexeme",
+      mode: "hybrid",
+    })).rejects.toThrow(/built with model model-a/);
+  });
 });

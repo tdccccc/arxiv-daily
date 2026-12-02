@@ -103,6 +103,25 @@ export function movePersonalLibraryDirectionCandidate(input: unknown): PersonalL
   const source = proposal.topics[topicIndex]!;
   if (targetTopicId !== null && source.targetTopicId === targetTopicId
     && source.suggestedName === suggestedName) return proposal;
+
+  // Reuse an existing proposal topic entry that already targets this settings
+  // topic so repeated moves merge cleanly instead of spawning duplicate topic
+  // entries or hitting the 12-topic proposal cap.
+  const existingTarget = targetTopicId === null
+    ? undefined
+    : proposal.topics.find((topic) => topic.targetTopicId === targetTopicId);
+  if (existingTarget) {
+    existingTarget.suggestedName = suggestedName;
+    if (existingTarget !== source) {
+      source.directions = source.directions.filter(({ id }) => id !== candidateId);
+      if (source.directions.length === 0) proposal.topics.splice(topicIndex, 1);
+      existingTarget.directions.push(candidate);
+      existingTarget.directions.sort(byId);
+    }
+    proposal.topics.sort(byId);
+    return outputProposal(proposal);
+  }
+
   if (proposal.topics.some(({ id }) => id === topicId)) {
     fail("conflict", "topicId already exists", { topicId });
   }

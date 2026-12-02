@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Modal, type App } from "obsidian";
 import {
+  confirmEmbeddingMode,
   confirmLibraryAuthorization,
   confirmLibraryRevocation,
   showLibraryInventoryPreview,
@@ -241,6 +242,21 @@ describe("personal library catalog modal", () => {
     expect(modal.contentEl.textContent).toContain("Failed6");
     expect(modal.contentEl.textContent).toContain("TruncatedYes");
     expect(modal.contentEl.textContent).not.toContain("/private");
+    expect(modal.contentEl.textContent).toContain("Index personal library titles and abstracts");
+    expect(modal.contentEl.textContent).not.toContain("index-personal-library-fulltext");
+  });
+});
+
+describe("embedding mode confirmation modal", () => {
+  it("highlights Local (not Remote) as the primary CTA matching default local mode and ADR 0013", async () => {
+    const result = confirmEmbeddingMode({} as App);
+    const modal = Modal.opened.at(-1)!;
+    const buttons = [...modal.contentEl.querySelectorAll<HTMLButtonElement>("button")];
+    expect(buttons.map((button) => button.textContent)).toEqual(["Local", "Remote"]);
+    expect(buttons[0]?.classList.contains("mod-cta")).toBe(true);
+    expect(buttons[1]?.classList.contains("mod-cta")).toBe(false);
+    buttons[0]?.click();
+    await expect(result).resolves.toBe("local");
   });
 });
 

@@ -79,6 +79,14 @@ export function createTransformersEmbeddingModelFromLoader(
     return tracked;
   }
 
+  function releaseActiveEmbed(): void {
+    activeEmbeds -= 1;
+    if (activeEmbeds === 0) {
+      for (const resolve of idleWaiters) resolve();
+      idleWaiters.clear();
+    }
+  }
+
   async function waitForIdleEmbeds(): Promise<void> {
     if (activeEmbeds === 0) return;
     await new Promise<void>((resolve) => idleWaiters.add(resolve));
@@ -122,23 +130,30 @@ export function createTransformersEmbeddingModelFromLoader(
         listeners.delete(report);
       }
       activeEmbeds += 1;
+      let inFlightBatch: Promise<unknown> | null = null;
       try {
         const vectors: Float32Array[] = [];
         for (let start = 0; start < texts.length; start += EMBED_BATCH_SIZE) {
           if (signal?.aborted) throw abortError(signal);
-          const output = await raceWithAbort(
-            extractor(texts.slice(start, start + EMBED_BATCH_SIZE), { pooling: "mean", normalize: true }),
-            signal,
+          const pending = extractor(
+            texts.slice(start, start + EMBED_BATCH_SIZE),
+            { pooling: "mean", normalize: true },
           );
+          inFlightBatch = pending;
+          const output = await raceWithAbort(pending, signal);
+          inFlightBatch = null;
           vectors.push(...tensorToVectors(output, LOCAL_EMBEDDING_DIMENSION));
           await options.yieldBetweenBatches?.();
         }
         return vectors;
       } finally {
-        activeEmbeds -= 1;
-        if (activeEmbeds === 0) {
-          for (const resolve of idleWaiters) resolve();
-          idleWaiters.clear();
+        if (inFlightBatch !== null) {
+          // Keep activeEmbeds incremented until the underlying extractor()
+          // promise actually settles so dispose() cannot free the ONNX/WASM
+          // session mid-inference after an abort.
+          void inFlightBatch.then(releaseActiveEmbed, releaseActiveEmbed);
+        } else {
+          releaseActiveEmbed();
         }
       }
     },
@@ -179,7 +194,16 @@ function tensorToVectors(tensor: TransformersEmbeddingTensor, expectedDimension:
   for (let i = 0; i < rows; i++) {
     const offset = i * expectedDimension;
     const row = new Float32Array(expectedDimension);
-    for (let j = 0; j < expectedDimension; j++) row[j] = tensor.data[offset + j] as number;
+    for (let j = 0; j < expectedDimension; j++) {
+      const value = tensor.data[offset + j];
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        throw new Error(`Embedding model returned a non-finite coordinate at row ${i}, index ${j}`);
+      }
+      row[j] = value;
+      if (!Number.isFinite(row[j]!)) {
+        throw new Error(`Embedding model returned a coordinate overflowing float32 at row ${i}, index ${j}`);
+      }
+    }
     vectors[i] = row;
   }
   return vectors;
@@ -188,6 +212,10 @@ function tensorToVectors(tensor: TransformersEmbeddingTensor, expectedDimension:
 /** Cancellation affects the caller; an in-flight engine load continues. */
 function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(abortError(signal));
+  }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(abortError(signal));
     signal.addEventListener("abort", onAbort, { once: true });

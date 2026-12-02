@@ -368,6 +368,7 @@ export async function indexPersonalLibraryFullText(
         observationFingerprints,
         contentHash: unit.contentHash,
         fallback: unit.fallback,
+        catalogTitle: catalog.papers[paperKey]?.title,
         catalogAbstract: catalog.papers[paperKey]?.abstract,
         source,
         extractor: input.extractor,
@@ -604,6 +605,7 @@ async function buildPaperDocument(input: {
   observationFingerprints: readonly string[];
   contentHash?: string;
   fallback: boolean;
+  catalogTitle?: string;
   catalogAbstract?: string;
   source: ScopedLibrarySource;
   extractor: PdfTextExtractor;
@@ -615,15 +617,57 @@ async function buildPaperDocument(input: {
   if (filePaths.length === 0) {
     throw new Error("paper has no file paths to index");
   }
-  const bytes = await input.source.readBinary(filePaths[0]!, { signal: input.signal });
-  const { extraction, derivation } = await extractIndexPages(input, new Uint8Array(bytes));
-  const pages = extraction.pages;
-  const title = extractTitleFromFirstPage(pages, extraction.layout, extraction.metadataTitle) ?? undefined;
   const isRemote = isRemoteEmbeddingModel(input.embedding);
-  const extracted = extractAbstractFromPages(pages, { allowLeadingTextFallback: !isRemote });
-  const verifiedAbstract = isVerifiedAbstractRoute(extracted.route) && extracted.abstract
-    ? extracted.abstract
-    : undefined;
+  const catalogTitle = !input.fallback ? input.catalogTitle?.trim() || undefined : undefined;
+  const catalogAbstract = !input.fallback ? input.catalogAbstract?.trim() || undefined : undefined;
+
+  let bestExtraction: {
+    title?: string;
+    extracted: ReturnType<typeof extractAbstractFromPages>;
+    verifiedAbstract?: string;
+    derivation: EvidenceDerivation;
+  } | undefined;
+  let lastExtractionError: unknown;
+  for (const filePath of filePaths) {
+    try {
+      const bytes = await input.source.readBinary(filePath, { signal: input.signal });
+      const { extraction, derivation } = await extractIndexPages(input, new Uint8Array(bytes));
+      const pages = extraction.pages;
+      const extractedTitle = extractTitleFromFirstPage(pages, extraction.layout, extraction.metadataTitle) ?? undefined;
+      const extracted = extractAbstractFromPages(pages, { allowLeadingTextFallback: !isRemote });
+      const verifiedAbstract = isVerifiedAbstractRoute(extracted.route) && extracted.abstract
+        ? extracted.abstract
+        : undefined;
+      const localAbstract = isRemote ? verifiedAbstract : (extracted.abstract || undefined);
+      const candidate = { title: extractedTitle, extracted, verifiedAbstract, derivation };
+      if (extractedTitle || localAbstract) {
+        bestExtraction = candidate;
+        break;
+      }
+      bestExtraction ??= candidate;
+    } catch (caught) {
+      if (isCancellationErrorLike(caught, input.signal)) throw caught;
+      lastExtractionError = caught;
+    }
+  }
+
+  const hasLocalText = Boolean(
+    bestExtraction
+    && (bestExtraction.title || (isRemote ? bestExtraction.verifiedAbstract : bestExtraction.extracted.abstract)),
+  );
+  const hasCatalogFallback = !input.fallback && Boolean(catalogTitle || catalogAbstract);
+  if (!bestExtraction && !hasCatalogFallback) {
+    throw lastExtractionError instanceof Error
+      ? lastExtractionError
+      : new Error(String(lastExtractionError ?? "PDF extraction failed"));
+  }
+
+  const derivation = bestExtraction?.derivation ?? {
+    parser: input.extractor.provenance,
+    ...CHUNK_DERIVATION_VERSIONS,
+  };
+  const title = hasLocalText ? bestExtraction?.title : (bestExtraction?.title ?? catalogTitle);
+  const verifiedAbstract = bestExtraction?.verifiedAbstract ?? (!hasLocalText ? catalogAbstract : undefined);
   // ADR 0004 §7 & ADR 0013 §0.5.0: never transmit arbitrary page-1 body text of
   // non-paper PDFs (files with no arXiv identity and no Abstract/(Dated:) marker)
   // to remote embedding endpoints under "titles and abstracts" consent.
@@ -632,10 +676,9 @@ async function buildPaperDocument(input: {
       "skipped for remote embedding: PDF has no Abstract marker (non-paper body text is not transmitted remotely)",
     );
   }
-  const catalogAbstract = !input.fallback ? input.catalogAbstract?.trim() || undefined : undefined;
   const embeddingAbstract = isRemote
     ? (verifiedAbstract ?? catalogAbstract)
-    : (extracted.abstract || undefined);
+    : (hasLocalText ? (bestExtraction?.extracted.abstract || undefined) : catalogAbstract);
   // Title and abstract are what the index covers (ADR 0013). They go in as one
   // text so the existing chunker produces the one or two chunks the phase
   // promises, rather than a second chunking path that would need its own
@@ -676,11 +719,28 @@ async function buildPaperDocument(input: {
     );
   }
   const dimension = input.embedding.dimension;
-  if (vectors.some((vector) => vector.length !== dimension)) {
-    throw new Error(`embedding model returned a vector of unexpected dimension`);
-  }
   const flat = new Float32Array(chunks.length * dimension);
-  vectors.forEach((vector, index) => flat.set(vector, index * dimension));
+  for (let rowIndex = 0; rowIndex < vectors.length; rowIndex += 1) {
+    const vector = vectors[rowIndex]!;
+    if (vector.length !== dimension) {
+      throw new Error(`embedding model returned a vector of unexpected dimension`);
+    }
+    const offset = rowIndex * dimension;
+    for (let coord = 0; coord < dimension; coord += 1) {
+      const value = vector[coord] as unknown;
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        throw new Error(
+          `embedding model returned a non-finite vector coordinate for ${paperKey} at chunk ${rowIndex}, index ${coord}`,
+        );
+      }
+      flat[offset + coord] = value;
+      if (!Number.isFinite(flat[offset + coord]!)) {
+        throw new Error(
+          `embedding model returned a float32-overflowing coordinate for ${paperKey} at chunk ${rowIndex}, index ${coord}`,
+        );
+      }
+    }
+  }
   return {
     schemaVersion: FULLTEXT_KNOWLEDGE_BASE_SCHEMA_VERSION,
     paperKey,
@@ -689,9 +749,10 @@ async function buildPaperDocument(input: {
     textHash,
     contentHash: input.contentHash,
     title,
-    // Only verified marker/dated abstracts are stored on the paper document and
-    // manifest so unclassified page-1 body prose from local indexing can never
-    // leak into remote direction generation or preview endpoints.
+    // Only verified marker/dated abstracts (or authoritative arXiv catalog
+    // fallback abstracts) are stored on the paper document and manifest so
+    // unclassified page-1 body prose from local indexing can never leak into
+    // remote direction generation or preview endpoints.
     abstract: verifiedAbstract,
     titleVersion: TITLE_EXTRACTION_VERSION,
     filePaths: [...filePaths],
@@ -719,10 +780,22 @@ async function rebindFallbackDocument(input: {
   let title = input.document.title;
   let abstract = input.document.abstract;
   if (input.refreshTitle) {
-    const path = input.filePaths[0];
-    if (!path) throw new Error("fallback paper has no file path for title refresh");
-    const bytes = await input.source.readBinary(path, { signal: input.signal });
-    const { extraction } = await extractIndexPages(input, new Uint8Array(bytes));
+    if (input.filePaths.length === 0) throw new Error("fallback paper has no file path for title refresh");
+    let extraction: PdfExtractionResult | undefined;
+    let lastError: unknown;
+    for (const path of input.filePaths) {
+      try {
+        const bytes = await input.source.readBinary(path, { signal: input.signal });
+        extraction = (await extractIndexPages(input, new Uint8Array(bytes))).extraction;
+        break;
+      } catch (caught) {
+        if (isCancellationErrorLike(caught, input.signal)) throw caught;
+        lastError = caught;
+      }
+    }
+    if (!extraction) {
+      throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "title refresh failed"));
+    }
     title = extractTitleFromFirstPage(extraction.pages, extraction.layout, extraction.metadataTitle) ?? undefined;
     // The refresh already parsed the pages the abstract lives on, so it costs
     // nothing extra here and it is the only way a document indexed before
@@ -965,13 +1038,13 @@ export async function searchFullTextKnowledgeBase(
   }
   const manifest = input.sourceManifest ?? await input.store.loadManifest();
   if (Object.keys(manifest.papers).length === 0) return [];
-  if (manifest.modelId && manifest.modelId !== input.embedding.modelId) {
+  const mode = input.mode ?? "hybrid";
+  if (mode !== "lexical" && manifest.modelId && manifest.modelId !== input.embedding.modelId) {
     throw new Error(
       `full-text knowledge base was built with model ${manifest.modelId} but the `
       + `current embedding model is ${input.embedding.modelId}; rebuild the index before searching`,
     );
   }
-  const mode = input.mode ?? "hybrid";
   const limit = input.limit ?? 10;
   const candidateLimit = input.candidateLimit ?? Math.max(50, limit * 5);
   const papers: FullTextPaperDocument[] = [];
@@ -1030,13 +1103,13 @@ async function searchOpenedGeneration(
 ): Promise<KnowledgeBasePaperMatch[]> {
   const descriptor = generation.descriptor;
   if (descriptor.corpusStats.chunkCount === 0) return [];
-  if (descriptor.modelId !== input.embedding.modelId) {
+  const mode = input.mode ?? "hybrid";
+  if (mode !== "lexical" && descriptor.modelId !== input.embedding.modelId) {
     throw new Error(
       `full-text generation was built with model ${descriptor.modelId} but the `
       + `current embedding model is ${input.embedding.modelId}; rebuild the full-text index before searching`,
     );
   }
-  const mode = input.mode ?? "hybrid";
   const limit = input.limit ?? 10;
   const candidateLimit = input.candidateLimit ?? Math.max(50, limit * 5);
   const lexical = mode === "dense" ? [] : await searchGenerationBm25({

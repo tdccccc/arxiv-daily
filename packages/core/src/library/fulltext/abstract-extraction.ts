@@ -132,8 +132,11 @@ export function extractAbstractFromPages(
   const usableChars = leading.reduce((sum, page) => sum + page.length, 0);
   if (usableChars < MIN_USABLE_CHARS) return { route: "none" };
 
-  const fallback = leadingProse(leading[0] ?? "");
-  return fallback ? { abstract: fallback, route: "leading-text" } : { route: "none" };
+  for (const page of leading) {
+    const fallback = leadingProse(page);
+    if (fallback) return { abstract: fallback, route: "leading-text" };
+  }
+  return { route: "none" };
 }
 
 /**

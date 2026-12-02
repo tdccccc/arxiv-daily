@@ -544,16 +544,13 @@ describe("full-text indexing orchestration", () => {
     expect(store.manifest.papers["arxiv:2403.19236"]?.chunkCount).toBe(1);
   });
 
-  it("fails a paper whose leading pages yield neither title nor abstract", async () => {
+  it("fails a fallback paper whose leading pages yield neither title nor abstract", async () => {
     // Storing it ready with zero chunks would leave a record search can never
     // match, reporting nothing wrong. A failure is visible in the run summary
     // and costs only two pages of parsing to retry.
-    const paperKey = "arxiv:2403.19236";
-    const catalog = makeCatalog([{
-      paperKey,
-      filePaths: ["lib/a.pdf"],
-      fingerprint: fingerprint("f1"),
-    }]);
+    const path = "lib/scanned-book.pdf";
+    const paperKey = fallbackPaperKey(path);
+    const catalog = makeCatalog([], [{ path, fingerprint: fingerprint("f1") }]);
     const store = new MemoryStore();
 
     const summary = await indexPersonalLibraryFullText({
@@ -573,6 +570,72 @@ describe("full-text indexing orchestration", () => {
     expect(record?.status).toBe("failed");
     expect(record?.error).toContain("no indexable text");
     expect(await store.loadPaper(paperKey)).toBeNull();
+  });
+
+  it("falls back to authoritative arXiv catalog title and abstract when local PDF is scanned or fails extraction", async () => {
+    const scannedKey = "arxiv:2403.19236";
+    const brokenKey = "arxiv:2403.19237";
+    const catalog = makeCatalog(
+      [
+        { paperKey: scannedKey, filePaths: ["lib/scanned.pdf"], fingerprint: fingerprint("f1") },
+        { paperKey: brokenKey, filePaths: ["lib/corrupt.pdf"], fingerprint: fingerprint("f2") },
+      ],
+      [],
+      {
+        [scannedKey]: "Scanned Cosmology Survey",
+        [brokenKey]: "Unreadable Font Cosmology Study",
+      },
+    );
+    catalog.papers[scannedKey]!.abstract = "Authoritative arXiv abstract for the scanned PDF.";
+    catalog.papers[brokenKey]!.abstract = "Authoritative arXiv abstract for the corrupt PDF.";
+    const store = new MemoryStore();
+    const extractor = new FakeExtractor({ "lib/scanned.pdf": ["   \n\n  \n"] });
+    extractor.failFor.add("lib/corrupt.pdf");
+
+    const summary = await indexPersonalLibraryFullText({
+      catalog,
+      source: new FakeSource(),
+      extractor,
+      embedding: new FakeEmbedding(),
+      store,
+      now: () => new Date(NOW),
+    });
+
+    expect(summary).toMatchObject({ indexed: 2, failed: 0, searchablePapers: 2 });
+    const scannedDoc = await store.loadPaper(scannedKey);
+    expect(scannedDoc?.chunks[0]?.text).toContain("Scanned Cosmology Survey");
+    expect(scannedDoc?.chunks[0]?.text).toContain("Authoritative arXiv abstract for the scanned PDF.");
+    const brokenDoc = await store.loadPaper(brokenKey);
+    expect(brokenDoc?.chunks[0]?.text).toContain("Unreadable Font Cosmology Study");
+    expect(brokenDoc?.chunks[0]?.text).toContain("Authoritative arXiv abstract for the corrupt PDF.");
+  });
+
+  it("tries secondary duplicate filePaths when filePaths[0] fails extraction", async () => {
+    const paperKey = "arxiv:2403.19236";
+    const catalog = makeCatalog([{
+      paperKey,
+      filePaths: ["lib/copy-a-corrupt.pdf", "lib/copy-b-healthy.pdf"],
+      fingerprint: fingerprint("f1"),
+    }]);
+    const store = new MemoryStore();
+    const extractor = new FakeExtractor({
+      "lib/copy-b-healthy.pdf": [leadingPage("Healthy Duplicate Paper Title", "We extract the abstract from the healthy duplicate copy after the first copy fails.")],
+    });
+    extractor.failFor.add("lib/copy-a-corrupt.pdf");
+
+    const summary = await indexPersonalLibraryFullText({
+      catalog,
+      source: new FakeSource(),
+      extractor,
+      embedding: new FakeEmbedding(),
+      store,
+      now: () => new Date(NOW),
+    });
+
+    expect(summary).toMatchObject({ indexed: 1, failed: 0 });
+    const doc = await store.loadPaper(paperKey);
+    expect(doc?.title).toBe("Healthy Duplicate Paper Title");
+    expect(doc?.abstract).toContain("healthy duplicate copy");
   });
 
   it("extracts a title for catalog-identified papers, not only fallback ones", async () => {
@@ -707,12 +770,12 @@ describe("full-text indexing orchestration", () => {
   });
 
   it("resumes a newly saved paper over a failed record at the same timestamp", async () => {
-    const key = "arxiv:2403.19236";
-    const catalog = makeCatalog([{ paperKey: key, filePaths: ["lib/a.pdf"], fingerprint: fingerprint("f1") }]);
+    const path = "lib/a.pdf";
+    const catalog = makeCatalog([], [{ path, fingerprint: fingerprint("f1") }]);
     const store = new MemoryStore(), embedding = new FakeEmbedding();
-    const extractor = new FakeExtractor({ "lib/a.pdf": [LONG_ALPHA] });
+    const extractor = new FakeExtractor({ [path]: [LONG_ALPHA] });
     const args = { catalog, store, embedding, extractor, source: new FakeSource(), now: () => new Date(NOW) };
-    extractor.failFor.add("lib/a.pdf");
+    extractor.failFor.add(path);
     expect(await indexPersonalLibraryFullText(args)).toMatchObject({ failed: 1 });
     extractor.failFor.clear();
     await expect(indexPersonalLibraryFullText({ ...args, beforeManifestCommit: () => { throw new Error("disk full"); } })).rejects.toThrow();
@@ -842,21 +905,21 @@ describe("full-text indexing orchestration", () => {
   });
 
   it("records a failed paper without failing the run", async () => {
-    const catalog = makeCatalog([
-      {
-        paperKey: "arxiv:2403.19236",
-        filePaths: ["lib/good.pdf"],
-        fingerprint: fingerprint("f1"),
-      },
-      {
-        paperKey: "arxiv:2309.11425",
-        filePaths: ["lib/bad.pdf"],
-        fingerprint: fingerprint("f2"),
-      },
-    ]);
+    const badPath = "lib/bad.pdf";
+    const badKey = fallbackPaperKey(badPath);
+    const catalog = makeCatalog(
+      [
+        {
+          paperKey: "arxiv:2403.19236",
+          filePaths: ["lib/good.pdf"],
+          fingerprint: fingerprint("f1"),
+        },
+      ],
+      [{ path: badPath, fingerprint: fingerprint("f2") }],
+    );
     const store = new MemoryStore();
-    const extractor = new FakeExtractor({ "lib/good.pdf": [LONG_ALPHA], "lib/bad.pdf": [LONG_BETA] });
-    extractor.failFor.add("lib/bad.pdf");
+    const extractor = new FakeExtractor({ "lib/good.pdf": [LONG_ALPHA], [badPath]: [LONG_BETA] });
+    extractor.failFor.add(badPath);
     const embedding = new FakeEmbedding();
 
     const summary = await indexPersonalLibraryFullText({ catalog, source: new FakeSource(), extractor, embedding, store, now: () => new Date(NOW) });
@@ -864,29 +927,56 @@ describe("full-text indexing orchestration", () => {
     expect(summary.indexed).toBe(1);
     expect(summary.failed).toBe(1);
     const manifest = await store.loadManifest();
-    expect(manifest.papers["arxiv:2309.11425"]!.status).toBe("failed");
-    expect(manifest.papers["arxiv:2309.11425"]!.error).toContain("extraction boom");
+    expect(manifest.papers[badKey]!.status).toBe("failed");
+    expect(manifest.papers[badKey]!.error).toContain("extraction boom");
     expect(manifest.papers["arxiv:2403.19236"]!.status).toBe("ready");
-    expect(await store.loadPaper("arxiv:2309.11425")).toBeNull();
+    expect(await store.loadPaper(badKey)).toBeNull();
   });
 
   it("retries a failed paper on the next run", async () => {
+    const path = "lib/a.pdf";
+    const key = fallbackPaperKey(path);
+    const catalog = makeCatalog([], [{ path, fingerprint: fingerprint("f1") }]);
+    const store = new MemoryStore();
+    const extractor = new FakeExtractor({ [path]: [LONG_ALPHA] });
+    const embedding = new FakeEmbedding();
+    extractor.failFor.add(path);
+    await indexPersonalLibraryFullText({ catalog, source: new FakeSource(), extractor, embedding, store, now: () => new Date(NOW) });
+    expect((await store.loadManifest()).papers[key]!.status).toBe("failed");
+
+    extractor.failFor.clear();
+    const summary = await indexPersonalLibraryFullText({ catalog, source: new FakeSource(), extractor, embedding, store, now: () => new Date(NOW) });
+    expect(summary.indexed).toBe(1);
+    expect((await store.loadManifest()).papers[key]!.status).toBe("ready");
+  });
+
+  it("rejects non-finite embedding vectors cleanly without poisoning the knowledge base", async () => {
     const catalog = makeCatalog([{
       paperKey: "arxiv:2403.19236",
       filePaths: ["lib/a.pdf"],
       fingerprint: fingerprint("f1"),
     }]);
     const store = new MemoryStore();
-    const extractor = new FakeExtractor({ "lib/a.pdf": [LONG_ALPHA] });
-    const embedding = new FakeEmbedding();
-    extractor.failFor.add("lib/a.pdf");
-    await indexPersonalLibraryFullText({ catalog, source: new FakeSource(), extractor, embedding, store, now: () => new Date(NOW) });
-    expect((await store.loadManifest()).papers["arxiv:2403.19236"]!.status).toBe("failed");
-
-    extractor.failFor.clear();
-    const summary = await indexPersonalLibraryFullText({ catalog, source: new FakeSource(), extractor, embedding, store, now: () => new Date(NOW) });
-    expect(summary.indexed).toBe(1);
-    expect((await store.loadManifest()).papers["arxiv:2403.19236"]!.status).toBe("ready");
+    const badEmbedding: EmbeddingModel = {
+      modelId: "fake-e5-q8",
+      dimension: 4,
+      prefixPolicy: "e5",
+      async embed(texts) {
+        return texts.map(() => new Float32Array([1, Number.NaN, 0, Number.POSITIVE_INFINITY]));
+      },
+    };
+    const summary = await indexPersonalLibraryFullText({
+      catalog,
+      source: new FakeSource(),
+      extractor: new FakeExtractor({ "lib/a.pdf": [LONG_ALPHA] }),
+      embedding: badEmbedding,
+      store,
+      now: () => new Date(NOW),
+    });
+    expect(summary).toMatchObject({ indexed: 0, failed: 1, searchablePapers: 0 });
+    expect((await store.loadManifest()).papers["arxiv:2403.19236"]?.status).toBe("failed");
+    expect((await store.loadManifest()).papers["arxiv:2403.19236"]?.error).toMatch(/non-finite/i);
+    expect(await store.loadPaper("arxiv:2403.19236")).toBeNull();
   });
 
   it("prunes papers that left the catalog and their documents", async () => {
@@ -1080,6 +1170,17 @@ describe("full-text indexing orchestration", () => {
     await expect(
       searchFullTextKnowledgeBase({ store, embedding: otherModel, queryText: "anything" }),
     ).rejects.toThrow(/built with model fake-e5-q8/);
+    expect(embedCalls).toBe(0);
+
+    // Lexical-only BM25 search never invokes the embedding model and must still
+    // work even when the configured embedding model changed.
+    const lexical = await searchFullTextKnowledgeBase({
+      store,
+      embedding: otherModel,
+      queryText: "alpha",
+      mode: "lexical",
+    });
+    expect(lexical.map((match) => match.paperKey)).toEqual(["arxiv:2403.19236"]);
     expect(embedCalls).toBe(0);
   });
 
@@ -1349,12 +1450,14 @@ describe("full-text indexing orchestration", () => {
     const obsolete = (await store.loadPaper(paperKey))!;
     obsolete.derivation = undefined;
     await store.savePaper(obsolete);
-    const failure: PdfTextExtractor = {
-      provenance: extractor.provenance,
-      async extractPdfText() { throw new Error("unreadable PDF"); },
+    const failingEmbedding: EmbeddingModel = {
+      modelId: embedding.modelId,
+      dimension: embedding.dimension,
+      prefixPolicy: embedding.prefixPolicy,
+      async embed() { throw new Error("embedding backend failed"); },
     };
     const summary = await indexPersonalLibraryFullText({
-      catalog, source: new FakeSource(), extractor: failure, embedding, store,
+      catalog, source: new FakeSource(), extractor, embedding: failingEmbedding, store,
     });
     expect(summary).toMatchObject({ failed: 1, searchablePapers: 0 });
     expect(store.manifest.papers[paperKey]?.status).toBe("failed");

@@ -757,12 +757,42 @@ describe("persisting the reviewed direction selection", () => {
     expandTopic(root, "Largest coverage");
     directionChoice(root, "Largest coverage direction 1").click();
     directionChoice(root, "Largest coverage direction 2").click();
-    expect(topicChoices(root)[0]!.checked).toBe(true);
+    expect(topicChoices(root)[0]!.checked).toBe(false);
     button(root, "Add to research topics").click();
 
     await vi.waitFor(() => expect(saveData).toHaveBeenCalledOnce());
     expect(saved[0]!.arxiv.topics.map((topic) => ({ name: topic.name, directions: topic.directions.map(({ text }) => text) })))
       .toEqual([{ name: "First tied coverage", directions: ["First tied coverage direction 1"] }]);
+  });
+
+  it("synchronizes Optional topic and direction checkboxes so checking a direction selects its topic", async () => {
+    const { root, saveData, saved } = openPluginReview();
+    // Topics 3+ ("Optional") start unchecked and their directions must not be pre-checked.
+    expect(topicChoices(root)[2]!.checked).toBe(false);
+    expect(directionChoice(root, "Second tied coverage direction 1").checked).toBe(false);
+    expect(topicChoices(root)[3]!.checked).toBe(false);
+    expect(directionChoice(root, "Small coverage direction 1").checked).toBe(false);
+
+    // Checking a direction inside an unchecked Optional topic auto-selects its parent topic
+    // and includes it on acceptance.
+    directionChoice(root, "Second tied coverage direction 1").click();
+    expect(topicChoices(root)[2]!.checked).toBe(true);
+
+    // Checking a thin-evidence direction inside an unchecked Optional topic also selects its topic.
+    directionChoice(root, "Small coverage direction 1").click();
+    expect(topicChoices(root)[3]!.checked).toBe(true);
+
+    // Unchecking the last direction in that topic unchecks its parent topic again.
+    directionChoice(root, "Small coverage direction 1").click();
+    expect(topicChoices(root)[3]!.checked).toBe(false);
+
+    button(root, "Add to research topics").click();
+    await vi.waitFor(() => expect(saveData).toHaveBeenCalledOnce());
+    expect(saved[0]!.arxiv.topics.map(({ name }) => name)).toEqual([
+      "Largest coverage",
+      "First tied coverage",
+      "Second tied coverage",
+    ]);
   });
 
   it("disables acceptance with an explanation when selected topics have no kept directions", () => {
