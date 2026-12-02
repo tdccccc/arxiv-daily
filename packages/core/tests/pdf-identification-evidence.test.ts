@@ -85,6 +85,26 @@ describe("pdf identification evidence", () => {
     expect(extractPdfIdentificationEvidence(pdf).arxivId).toBe("2512.16010");
   });
 
+  it("extracts bare modern arXiv IDs from Info dict /arXivID and /arXiv entries while rejecting invalid ones", () => {
+    const bareArxivId = pdfWith([], ["/arXivID (2610.00001) "]);
+    expect(extractPdfIdentificationEvidenceWithSource(bareArxivId)).toEqual({
+      arxivId: "2610.00001",
+      arxivIdSource: "info-dict",
+    });
+
+    const bareVersionedArxiv = pdfWith([], ["/arXiv (2610.00001v2) "]);
+    expect(extractPdfIdentificationEvidenceWithSource(bareVersionedArxiv)).toEqual({
+      arxivId: "2610.00001",
+      arxivIdSource: "info-dict",
+    });
+
+    const invalidMonth = pdfWith([], ["/arXivID (2413.12345) "]);
+    expect(extractPdfIdentificationEvidence(invalidMonth).arxivId).toBeUndefined();
+
+    const preModernYear = pdfWith([], ["/arXivID (0612.1234) "]);
+    expect(extractPdfIdentificationEvidence(preModernYear).arxivId).toBeUndefined();
+  });
+
   it("falls back to stream headers when the Info dict has no /arXivID", () => {
     const pdf = pdfWith(
       [{ text: "(arXiv:2302.05010v2 [astro-ph.CO]) Tj\n(Title) Tj" }],

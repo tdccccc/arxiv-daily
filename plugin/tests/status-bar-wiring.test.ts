@@ -55,7 +55,7 @@ function memoryStorage(files: Record<string, string>): StorageAdapter {
     remove: async (path) => { data.delete(path); },
     rename: async (from, to) => { data.set(to, data.get(from)!); data.delete(from); },
     writeTextAtomic: async (path, content) => { data.set(path, content); },
-    acquireLock: vi.fn(async () => null),
+    acquireLock: vi.fn(async () => ({ release: async () => {} })),
     list: vi.fn(async () => []),
   };
 }

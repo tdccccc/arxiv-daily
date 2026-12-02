@@ -9,6 +9,33 @@ function isNonNullObject(value: unknown): value is Record<string, unknown> {
  return Boolean(value) && typeof value === 'object';
 }
 
+function isSameCleanLlmBaseUrl(value: unknown, existing: unknown): boolean {
+ if (typeof value !== 'string' || typeof existing !== 'string' || value.length > 20000) return false;
+ for (let index = 0; index < value.length; index += 1) {
+  const code = value.charCodeAt(index);
+  if (code <= 0x1f || code === 0x7f) return false;
+ }
+ const trimmed = value.trim();
+ if (trimmed) {
+  try {
+   const parsed = new URL(trimmed);
+   if (
+    !['http:', 'https:'].includes(parsed.protocol)
+    || !parsed.hostname
+    || parsed.username
+    || parsed.password
+    || parsed.search
+    || parsed.hash
+   ) {
+    return false;
+   }
+  } catch {
+   return false;
+  }
+ }
+ return canonicalLlmBaseUrl(value) === canonicalLlmBaseUrl(existing);
+}
+
 /** Only host wire names live here; defaults and editing rules come from core. */
 const paths: Record<string, readonly [string,string]> = {
  'llm.apiKey':['llm','api_key'],'llm.provider':['llm','provider'],'llm.baseUrl':['llm','base_url'],'llm.model':['llm','model'],'llm.thinkingMode':['llm','thinking_mode'],'llm.reasoningEffort':['llm','reasoning_effort'],
@@ -31,6 +58,7 @@ export function patchWorkbenchBusinessSettings(document: Record<string,unknown>,
   if(secrets.has(key) && (value===undefined||value===''))return;
   const [group,field]=key.split('.') as [keyof PluginSettings,string];
   const target=candidate[group] as unknown as Record<string,unknown>;
+  if (key === 'llm.baseUrl' && isSameCleanLlmBaseUrl(value, target[field])) return;
   if(JSON.stringify(target[field])!==JSON.stringify(value))changed.push(key);
   // Older clients omit directions; they cannot replace an accepted direction list
   // merely by resubmitting the compatibility description shadow.
