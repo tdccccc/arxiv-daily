@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { Modal, TFile } from "obsidian";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -12,6 +13,7 @@ import {
   bindSearchClearButton,
   expectedDetailSummaryPath,
   filterDashboardMarkdownFiles,
+  formatDeleteDetailSummaryMessage,
   formatLogEntries,
   isExpectedGeneratedDetailSummary,
   openDashboardView,
@@ -1292,5 +1294,206 @@ describe("dashboard Starred empty-state Show All", () => {
     expect(starred.getAttribute("aria-pressed")).toBe("false");
     expect(starred.classList.contains("is-active")).toBe(false);
     expect(renderCurrentResults).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("dashboard batch selection hygiene", () => {
+  const generatedDetail = (id: string, title: string) =>
+    [
+      "---",
+      `arxiv_id: "${id}"`,
+      "---",
+      `# ${title}`,
+      "",
+      `- **arXiv**: [${id}](https://arxiv.org/abs/${id})`,
+      "",
+      "## Research question",
+      "A".repeat(150),
+      "## Method",
+      "B".repeat(150),
+      "## Evidence",
+      "C".repeat(150),
+      "## Limitations",
+      "D".repeat(150),
+    ].join("\n");
+
+  it("lists affected paper titles in the delete confirmation message", () => {
+    const single = formatDeleteDetailSummaryMessage([
+      { arxivId: "2606.00001", title: "Sparse Attention" },
+    ]);
+    expect(single).toContain("Delete 1 detail summary file");
+    expect(single).toContain("Affected paper: Sparse Attention (2606.00001).");
+
+    const many = formatDeleteDetailSummaryMessage([
+      { arxivId: "2606.00001", title: "First Paper" },
+      { arxivId: "2606.00002", title: "Second Paper" },
+      { arxivId: "2606.00003", title: "Third Paper" },
+      { arxivId: "2606.00004", title: "Fourth Paper" },
+      { arxivId: "2606.00005", title: "Fifth Paper" },
+      { arxivId: "2606.00006", title: "Sixth Paper" },
+      { arxivId: "2606.00007", title: "Seventh Paper" },
+    ]);
+    expect(many).toContain("Delete 7 detail summary files");
+    expect(many).toContain("First Paper (2606.00001)");
+    expect(many).toContain("Fifth Paper (2606.00005)");
+    expect(many).toContain(", and 2 more.");
+    expect(many).not.toContain("Sixth Paper");
+  });
+
+  it("clears selectedIds on tab switch, detail filter, search/topic/date filter changes, and resetFilters", () => {
+    vi.useFakeTimers();
+    try {
+      const view = makeView();
+      view.contentEl = document.createElement("div");
+      view.entries = [
+        indexedPaper("2606.00001", { primaryTopic: "rag", topics: ["rag"], priority: "high", detail: true, paperPath: "arxiv-daily/papers/2606.00001.md" }),
+        indexedPaper("2606.00002", { primaryTopic: "agents", topics: ["agents"], priority: "normal", detail: false }),
+      ];
+      view.detailSummaryIds = new Set(["2606.00001"]);
+      view.query = { tab: "all" };
+      view.statsEl = document.createElement("div");
+      view.batchEl = document.createElement("div");
+      view.resultsEl = document.createElement("div");
+      view.libraryResultsEl = document.createElement("div");
+      vi.spyOn(view, "render").mockImplementation(() => {});
+      vi.spyOn(view, "refreshLibrarySearch").mockImplementation(() => {});
+
+      // Tab switch clears selection
+      view.selectedIds = new Set(["2606.00001", "2606.00002"]);
+      view.switchTab("starred");
+      expect(view.selectedIds.size).toBe(0);
+
+      // Detail summary toolbar filter toggle clears selection
+      const toolbarHost = document.createElement("div");
+      view.renderToolbar(toolbarHost, {
+        rows: [],
+        stats: { total: 2, weekAdded: 2, starred: 1, details: 1 },
+        tabCounts: { all: 2, starred: 1 },
+      });
+      const detailToggle = Array.from(toolbarHost.querySelectorAll("button"))
+        .find((button) => button.textContent?.includes("Detail summary")) as HTMLButtonElement;
+      view.selectedIds = new Set(["2606.00001"]);
+      detailToggle.click();
+      expect(view.selectedIds.size).toBe(0);
+
+      // Search input, search clear, topic select, dateFrom, dateTo clear selection
+      const filterHost = document.createElement("div");
+      view.renderFilters(filterHost);
+      const search = filterHost.querySelector("input[type='search']") as HTMLInputElement;
+      const clearSearch = filterHost.querySelector("button[aria-label='Clear search']") as HTMLButtonElement;
+      const topic = filterHost.querySelector("select") as HTMLSelectElement;
+      const dateFrom = filterHost.querySelector("input[aria-label='Date from']") as HTMLInputElement;
+      const dateTo = filterHost.querySelector("input[aria-label='Date to']") as HTMLInputElement;
+
+      view.selectedIds = new Set(["2606.00001"]);
+      search.value = "rag";
+      search.dispatchEvent(new Event("input"));
+      vi.runAllTimers();
+      expect(view.selectedIds.size).toBe(0);
+
+      view.selectedIds = new Set(["2606.00001"]);
+      clearSearch.click();
+      expect(view.selectedIds.size).toBe(0);
+
+      view.selectedIds = new Set(["2606.00001"]);
+      topic.value = "rag";
+      topic.dispatchEvent(new Event("change"));
+      expect(view.selectedIds.size).toBe(0);
+
+      view.selectedIds = new Set(["2606.00001"]);
+      dateFrom.value = "2026-06-01";
+      dateFrom.dispatchEvent(new Event("change"));
+      expect(view.selectedIds.size).toBe(0);
+
+      view.selectedIds = new Set(["2606.00001"]);
+      dateTo.value = "2026-06-30";
+      dateTo.dispatchEvent(new Event("change"));
+      expect(view.selectedIds.size).toBe(0);
+
+      // resetFilters clears selection
+      view.selectedIds = new Set(["2606.00001"]);
+      view.resetFilters();
+      expect(view.selectedIds.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores hidden or stale selectedIds in runBatchStar and runBatchDeleteSummary and shows visible paper titles in confirm modal", async () => {
+    Modal.opened = [];
+    const visibleId = "2606.00001";
+    const hiddenId = "2606.00002";
+    const visiblePath = `arxiv-daily/papers/${visibleId}.md`;
+    const hiddenPath = `arxiv-daily/papers/${hiddenId}.md`;
+    const visibleEntry = indexedPaper(visibleId, {
+      title: "Visible Starred Paper",
+      priority: "high",
+      detail: true,
+      paperPath: visiblePath,
+      dailyReports: ["arxiv-daily/daily/2026-06-10.md"],
+    });
+    const hiddenEntry = indexedPaper(hiddenId, {
+      title: "Hidden Unstarred Paper",
+      priority: "normal",
+      detail: true,
+      paperPath: hiddenPath,
+      dailyReports: ["arxiv-daily/daily/2026-06-10.md"],
+    });
+    const storage = makeStorage({
+      "arxiv-daily/.index/papers.json": JSON.stringify({
+        schemaVersion: 5,
+        updatedAt: "2026-06-11T00:00:00.000Z",
+        papers: {
+          [`arxiv:${visibleId}`]: { ...visibleEntry, paperKey: `arxiv:${visibleId}`, externalId: visibleId },
+          [`arxiv:${hiddenId}`]: { ...hiddenEntry, paperKey: `arxiv:${hiddenId}`, externalId: hiddenId },
+        },
+      }),
+    });
+    const store = new PaperIndexStore(storage, DEFAULT_SETTINGS.output);
+    const trashFile = vi.fn().mockResolvedValue(undefined);
+    const vaultFiles: Record<string, { file: TFile; text: string }> = {
+      [visiblePath]: { file: new TFile(visiblePath), text: generatedDetail(visibleId, "Visible Starred Paper") },
+      [hiddenPath]: { file: new TFile(hiddenPath), text: generatedDetail(hiddenId, "Hidden Unstarred Paper") },
+    };
+
+    const view = makeView();
+    view.plugin.buildPaperIndex = () => store;
+    view.plugin.app.fileManager = { trashFile };
+    view.plugin.app.vault = {
+      adapter: {},
+      getAbstractFileByPath: (path: string) => vaultFiles[path]?.file ?? null,
+      read: async (file: TFile) => vaultFiles[file.path]!.text,
+    };
+    view.entries = [visibleEntry, hiddenEntry];
+    view.detailSummaryIds = new Set([visibleId, hiddenId]);
+    view.query = { tab: "starred" };
+    view.reloadIndex = vi.fn().mockResolvedValue(undefined);
+    view.refreshCalendarDailyReports = vi.fn().mockResolvedValue(undefined);
+    view.render = vi.fn();
+
+    // Even if hiddenId + nonexistent ID somehow remain in selectedIds, runBatchStar
+    // must only act on matched rows (visibleId on Starred tab).
+    view.selectedIds = new Set([hiddenId, "2606.99999"]);
+    await view.runBatchStar(true);
+    expect((await store.get(hiddenId))?.priority).toBe("normal");
+    expect(view.selectedIds.size).toBe(0);
+
+    // Delete summary with both a visible and hidden selected ID must only confirm
+    // and trash the visible paper, listing its title in the modal.
+    view.selectedIds = new Set([visibleId, hiddenId, "2606.99999"]);
+    const deleting = view.runBatchDeleteSummary();
+    await vi.waitFor(() => expect(Modal.opened.length).toBe(1));
+    const modal = Modal.opened.at(-1)!;
+    expect(modal.contentEl.textContent).toContain("Visible Starred Paper");
+    expect(modal.contentEl.textContent).not.toContain("Hidden Unstarred Paper");
+    const confirmDelete = Array.from(modal.contentEl.querySelectorAll("button"))
+      .find((button) => button.textContent === "Delete") as HTMLButtonElement;
+    confirmDelete.click();
+    await deleting;
+
+    expect(trashFile).toHaveBeenCalledTimes(1);
+    expect(trashFile).toHaveBeenCalledWith(vaultFiles[visiblePath]!.file);
+    expect((await store.get(visibleId))?.detail).toBe(false);
+    expect((await store.get(hiddenId))?.detail).toBe(true);
   });
 });

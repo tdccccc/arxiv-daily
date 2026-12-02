@@ -226,6 +226,31 @@ export function bindSearchClearButton(
   });
 }
 
+const MAX_DELETE_CONFIRM_TITLES = 5;
+const MAX_DELETE_CONFIRM_TITLE_CHARS = 90;
+
+export function formatDeleteDetailSummaryMessage(
+  entries: readonly Pick<DashboardRow["entry"], "arxivId" | "title">[],
+): string {
+  const base = `Delete ${entries.length} detail summary file${entries.length === 1 ? "" : "s"} from the vault? Daily report entries will stay in the Dashboard.`;
+  if (entries.length === 0) return base;
+  const shown = entries.slice(0, MAX_DELETE_CONFIRM_TITLES).map((entry) => {
+    const title = entry.title.trim();
+    if (!title) return entry.arxivId;
+    const shortTitle =
+      title.length > MAX_DELETE_CONFIRM_TITLE_CHARS
+        ? `${title.slice(0, MAX_DELETE_CONFIRM_TITLE_CHARS - 1).trimEnd()}…`
+        : title;
+    return `${shortTitle} (${entry.arxivId})`;
+  });
+  const remaining = entries.length - shown.length;
+  const list =
+    remaining > 0
+      ? `${shown.join("; ")}, and ${remaining} more`
+      : shown.join("; ");
+  return `${base} Affected paper${entries.length === 1 ? "" : "s"}: ${list}.`;
+}
+
 export async function refreshOpenDashboardViews(
   plugin: ArxivDailyPlugin,
 ): Promise<void> {
@@ -423,6 +448,7 @@ class ArxivDailyDashboardView extends ItemView {
         this.lastSyncedHistoryPaths = historyPaths;
       }
       this.entries = Object.values(index.papers);
+      this.pruneSelectedIds(new Set(this.entries.map((entry) => entry.arxivId)));
       try {
         this.searchIndex = new PaperSearchIndex(this.entries);
       } catch (e) {
@@ -438,6 +464,7 @@ class ArxivDailyDashboardView extends ItemView {
       this.error = null;
     } catch (e) {
       this.entries = [];
+      this.selectedIds.clear();
       this.searchIndex = null;
       this.dailyReports = [];
       this.calendarDailyReports = new Map();
@@ -650,13 +677,8 @@ class ArxivDailyDashboardView extends ItemView {
     precomputed?: ReturnType<typeof queryDashboard>,
   ): void {
     if (!this.statsEl || !this.batchEl || !this.resultsEl) return;
-    const result =
-      precomputed ??
-      queryDashboard(this.entries, this.query, {
-        detailSummaryIds: this.detailSummaryIds,
-        searchIndex: this.searchIndex,
-        topics: this.plugin.settings.arxiv.topics,
-      });
+    const result = precomputed ?? this.currentQueryResult();
+    this.pruneSelectedIds(new Set(result.rows.map((row) => row.arxivId)));
     this.statsEl.empty();
     this.batchEl.empty();
     this.resultsEl.empty();
@@ -667,7 +689,7 @@ class ArxivDailyDashboardView extends ItemView {
     );
     this.currentPage = page.currentPage;
     this.renderStats(this.statsEl, result);
-    this.renderBatchControls(this.batchEl, page);
+    this.renderBatchControls(this.batchEl, page, result.rows);
     if (result.rows.length === 0) {
       this.renderEmptyState(this.resultsEl, result);
       return;
@@ -811,6 +833,7 @@ class ArxivDailyDashboardView extends ItemView {
 
   private resetFilters(): void {
     this.clearSearchDebounce();
+    this.selectedIds.clear();
     this.query = {
       tab: this.query.tab ?? "starred",
       ...(this.query.sort ? { sort: this.query.sort } : {}),
@@ -918,6 +941,7 @@ class ArxivDailyDashboardView extends ItemView {
         this.detailSummaryIds.has(entry.arxivId),
       ),
       () => {
+        this.selectedIds.clear();
         this.query = {
           ...this.query,
           detailSummary:
@@ -978,6 +1002,7 @@ class ArxivDailyDashboardView extends ItemView {
    * then repaints the results.
    */
   private switchTab(tab: DashboardTab, tabs?: HTMLElement): void {
+    this.selectedIds.clear();
     this.query = { ...this.query, tab };
     this.currentPage = 0;
     const tabBar = tabs ?? this.contentEl.querySelector<HTMLElement>(
@@ -1438,6 +1463,7 @@ class ArxivDailyDashboardView extends ItemView {
     bindSearchClearButton(search, clearButton, () => {
       this.clearSearchDebounce();
       this.searchDebounceTimer = null;
+      this.selectedIds.clear();
       this.query = { ...this.query, search: undefined };
       this.currentPage = 0;
       this.renderCurrentResults();
@@ -1447,6 +1473,7 @@ class ArxivDailyDashboardView extends ItemView {
       this.clearSearchDebounce();
       this.searchDebounceTimer = window.setTimeout(() => {
         this.searchDebounceTimer = null;
+        this.selectedIds.clear();
         this.query = { ...this.query, search: search.value.trim() || undefined };
         this.currentPage = 0;
         this.renderCurrentResults();
@@ -1467,6 +1494,7 @@ class ArxivDailyDashboardView extends ItemView {
       this.query.topics?.[0] ?? "",
     );
     topic.addEventListener("change", () => {
+      this.selectedIds.clear();
       this.query = {
         ...this.query,
         topics: topic.value ? [topic.value] : undefined,
@@ -1492,6 +1520,7 @@ class ArxivDailyDashboardView extends ItemView {
     });
     dateFrom.value = this.query.dateFrom ?? "";
     dateFrom.addEventListener("change", () => {
+      this.selectedIds.clear();
       this.query = {
         ...this.query,
         dateFrom: dateFrom.value || undefined,
@@ -1509,6 +1538,7 @@ class ArxivDailyDashboardView extends ItemView {
     });
     dateTo.value = this.query.dateTo ?? "";
     dateTo.addEventListener("change", () => {
+      this.selectedIds.clear();
       this.query = {
         ...this.query,
         dateTo: dateTo.value || undefined,
@@ -1707,11 +1737,8 @@ class ArxivDailyDashboardView extends ItemView {
 
   private refreshBatchControlsForCurrentPage(): void {
     if (!this.batchEl) return;
-    const result = queryDashboard(this.entries, this.query, {
-      detailSummaryIds: this.detailSummaryIds,
-      searchIndex: this.searchIndex,
-      topics: this.plugin.settings.arxiv.topics,
-    });
+    const result = this.currentQueryResult();
+    this.pruneSelectedIds(new Set(result.rows.map((row) => row.arxivId)));
     const page = paginateDashboardRows(
       result.rows,
       this.currentPage,
@@ -1719,14 +1746,15 @@ class ArxivDailyDashboardView extends ItemView {
     );
     this.currentPage = page.currentPage;
     this.batchEl.empty();
-    this.renderBatchControls(this.batchEl, page);
+    this.renderBatchControls(this.batchEl, page, result.rows);
   }
 
   private renderBatchControls(
     contentEl: HTMLElement,
     page: DashboardPage<DashboardRow>,
+    matchedRows?: readonly DashboardRow[],
   ): void {
-    const selectedCount = this.selectedIds.size;
+    const selectedCount = this.selectedArxivIds(matchedRows).length;
     const toolbar = contentEl.createDiv({
       cls: "arxiv-daily-dashboard__batch",
     });
@@ -1758,7 +1786,7 @@ class ArxivDailyDashboardView extends ItemView {
       actions,
       "trash-2",
       "Delete summary",
-      this.selectedDetailSummaryCount(),
+      this.selectedDetailSummaryCount(matchedRows),
       () =>
         this.runBatchDeleteSummary(),
       { warning: true },
@@ -2644,12 +2672,32 @@ class ArxivDailyDashboardView extends ItemView {
     await this.reloadIndex();
   }
 
-  private selectedArxivIds(): string[] {
+  private currentQueryResult(): ReturnType<typeof queryDashboard> {
+    return queryDashboard(this.entries, this.query, {
+      detailSummaryIds: this.detailSummaryIds,
+      searchIndex: this.searchIndex,
+      topics: this.plugin.settings.arxiv.topics,
+    });
+  }
+
+  private pruneSelectedIds(validIds: ReadonlySet<string>): void {
+    for (const id of this.selectedIds) {
+      if (!validIds.has(id)) this.selectedIds.delete(id);
+    }
+  }
+
+  private selectedArxivIds(matchedRows?: readonly DashboardRow[]): string[] {
+    if (this.selectedIds.size === 0) return [];
+    const rows = matchedRows ?? this.currentQueryResult().rows;
+    const matchedIds = new Set(rows.map((row) => row.arxivId));
+    this.pruneSelectedIds(matchedIds);
     return [...this.selectedIds];
   }
 
-  private selectedDetailSummaryCount(): number {
-    return this.selectedArxivIds().filter((id) => {
+  private selectedDetailSummaryCount(
+    matchedRows?: readonly DashboardRow[],
+  ): number {
+    return this.selectedArxivIds(matchedRows).filter((id) => {
       const entry = this.entries.find((candidate) => candidate.arxivId === id);
       return Boolean(entry && this.hasDeletableDetailSummary(entry));
     }).length;
@@ -2690,7 +2738,7 @@ class ArxivDailyDashboardView extends ItemView {
     const choice = await chooseModal(
       this.plugin.app,
       "Delete detail summaries",
-      `Delete ${entries.length} detail summary file${entries.length === 1 ? "" : "s"} from the vault? Daily report entries will stay in the Dashboard.`,
+      formatDeleteDetailSummaryMessage(entries),
       [
         { label: "Cancel", value: "cancel" },
         { label: "Delete", value: "delete", warning: true },

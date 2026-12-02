@@ -476,21 +476,13 @@ export function renderEmailSenderRow(
     },
   });
   input.value = tab.plugin.settings.email[key] ?? "";
+  const saveSender = () => saveEmailFieldDraft(tab, input, key);
+  tab.registerDraftSave(settingKey, saveSender);
+  input.addEventListener("input", () => {
+    tab.beginControlChange(input);
+  });
   input.addEventListener("change", () => {
-    // From email is an address and is trimmed; From name is kept as typed.
-    const next = key === "fromEmail" ? input.value.trim() : input.value;
-    const revision = tab.beginControlChange(input);
-    tab.runAction(`save From ${key === "fromEmail" ? "email" : "name"}`, async () => {
-      try {
-        await tab.changeSettingValue(settingKey, next);
-        if (tab.isCurrentControlChange(input, revision)) input.value = next;
-      } catch (error) {
-        if (tab.isCurrentControlChange(input, revision)) {
-          input.value = tab.restoreCurrentStringControlValue(error, settingKey);
-        }
-        throw error;
-      }
-    });
+    tab.runAction(`save From ${key === "fromEmail" ? "email" : "name"}`, saveSender);
   });
 }
 
@@ -670,39 +662,56 @@ export function renderEmailModeRow(
   });
 }
 
+type EmailDraftField = "to" | "fromEmail" | "fromName";
+
 interface EmailSaveState {
   tail: Promise<void>;
   latest?: { value: string; promise: Promise<void> };
 }
 
-const emailSaveStates = new WeakMap<ArxivDailySettingTab, EmailSaveState>();
+const emailSaveStates = new WeakMap<
+  ArxivDailySettingTab,
+  Map<EmailDraftField, EmailSaveState>
+>();
 
-function emailSaveState(tab: ArxivDailySettingTab): EmailSaveState {
-  const existing = emailSaveStates.get(tab);
+function emailSaveState(
+  tab: ArxivDailySettingTab,
+  field: EmailDraftField,
+): EmailSaveState {
+  let byField = emailSaveStates.get(tab);
+  if (!byField) {
+    byField = new Map();
+    emailSaveStates.set(tab, byField);
+  }
+  const existing = byField.get(field);
   if (existing) return existing;
-  const state = { tail: Promise.resolve() };
-  emailSaveStates.set(tab, state);
+  const state: EmailSaveState = { tail: Promise.resolve() };
+  byField.set(field, state);
   return state;
 }
 
-async function saveEmailToDraft(
+async function saveEmailFieldDraft(
   tab: ArxivDailySettingTab,
   input: HTMLInputElement,
+  field: EmailDraftField,
 ): Promise<void> {
-  const next = input.value.trim();
-  const state = emailSaveState(tab);
+  const settingKey = `email.${field}`;
+  const current = (): string => tab.plugin.settings.email[field] ?? "";
+  // Your email and From email are trimmed addresses; From name is kept as typed.
+  const next = field === "fromName" ? input.value : input.value.trim();
+  const state = emailSaveState(tab, field);
   if (state.latest?.value === next) return state.latest.promise;
-  if (next === tab.plugin.settings.email.to) return;
-  input.value = next;
+  if (!state.latest && next === current()) return;
+  if (field !== "fromName") input.value = next;
   const revision = tab.beginControlChange(input);
   const operation = state.tail.then(async () => {
-    if (next === tab.plugin.settings.email.to) return;
+    if (next === current()) return;
     try {
-      await tab.changeSettingValue("email.to", next);
+      await tab.changeSettingValue(settingKey, next);
       if (tab.isCurrentControlChange(input, revision)) input.value = next;
     } catch (error) {
       if (tab.isCurrentControlChange(input, revision)) {
-        input.value = tab.restoreCurrentStringControlValue(error, "email.to");
+        input.value = tab.restoreCurrentStringControlValue(error, settingKey);
       }
       throw error;
     }
@@ -716,8 +725,22 @@ async function saveEmailToDraft(
   await save;
 }
 
-async function waitForEmailToSave(tab: ArxivDailySettingTab): Promise<void> {
-  await emailSaveStates.get(tab)?.latest?.promise;
+async function waitForEmailToSave(
+  tab: ArxivDailySettingTab,
+  options: { includeSender?: boolean } = {},
+): Promise<void> {
+  await tab.flushDraftSave("email.to");
+  if (options.includeSender) {
+    await tab.flushDraftSave("email.fromEmail");
+    await tab.flushDraftSave("email.fromName");
+  }
+  const states = emailSaveStates.get(tab);
+  if (!states) return;
+  await states.get("to")?.latest?.promise;
+  if (options.includeSender) {
+    await states.get("fromEmail")?.latest?.promise;
+    await states.get("fromName")?.latest?.promise;
+  }
 }
 
 function renderEmailActionButton(
@@ -764,7 +787,11 @@ export function renderEmailToRow(
     attr: { placeholder: "you@example.com" },
   });
   input.value = tab.plugin.settings.email.to;
-  const saveEmail = () => saveEmailToDraft(tab, input);
+  const saveEmail = () => saveEmailFieldDraft(tab, input, "to");
+  tab.registerDraftSave("email.to", saveEmail);
+  input.addEventListener("input", () => {
+    tab.beginControlChange(input);
+  });
   input.addEventListener("change", () => {
     tab.runAction("save email address", saveEmail);
   });
@@ -801,7 +828,7 @@ export function renderEmailApiKeyRow(
     // own blur handler still runs, then flush it before sending either way.
     preserveFocus: true,
     beforeRun: async () => {
-      await waitForEmailToSave(tab);
+      await waitForEmailToSave(tab, { includeSender: true });
       await saveApiKey();
     },
     run: () => tab.plugin.sendTestEmail(),

@@ -120,6 +120,16 @@ describe("dashboard reloadIndex with unchanged markdown files", () => {
     await view.refreshFromVault();
     expect(readSpy).toHaveBeenCalled();
   });
+
+  it("prunes selectedIds against current entries on reloadIndex", async () => {
+    const { view } = setup();
+    const internals = view as unknown as { selectedIds: Set<string> };
+    internals.selectedIds = new Set(["2606.00001", "2606.99999"]);
+
+    await view.reloadIndex();
+
+    expect([...internals.selectedIds]).toEqual(["2606.00001"]);
+  });
 });
 
 describe("dashboard recent-dates foreground refresh", () => {
