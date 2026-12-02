@@ -422,6 +422,81 @@ The results include a measured improvement, uncertainty estimates, and a compari
     expect(files.has(`${root}/2606.13359/source.meta.json`)).toBe(false);
     expect(dirs.has(`${root}/2606.13359`)).toBe(false);
   });
+
+  it("keeps downloaded arXiv source when writing the source cache fails", async () => {
+    const tex = String.raw`
+\documentclass{article}
+\begin{document}
+\begin{abstract}
+Source abstract preserved despite a transient cache write failure on disk.
+\end{abstract}
+\section{Method}
+We describe the full model, dataset, calibration strategy, and evaluation procedure in detail.
+\end{document}
+`;
+    const fetcher = {
+      fetchPaperHtml: vi.fn(async () => ({ ok: false, status: 404 })),
+      fetchSource: vi.fn(async () => ({ ok: true, body: toArrayBuffer(tex) })),
+      fetchPaperAbsPage: vi.fn(),
+    };
+    const { storage } = makeStorage();
+    storage.writeBinary = vi.fn(async () => {
+      throw new Error("ENOSPC: disk full");
+    });
+    const logger = new Logger("error");
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    const paperFetcher = new PaperContentFetcher(
+      fetcher as any,
+      makeCache() as any,
+      logger,
+      markupParser,
+      {
+        storage,
+        cacheDir: ".obsidian/plugins/arxiv-daily/.cache/source",
+        expiryDays: 7,
+      },
+    );
+
+    const result = await paperFetcher.fetch("2606.13359", opts);
+
+    expect(result.fullTextSource).toBe("arxiv-source");
+    expect(result.fullSections).toContain("## Method");
+    expect(result.fullSections).toContain("calibration strategy");
+    expect(fetcher.fetchPaperAbsPage).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("source cache write failed for 2606.13359"),
+      expect.any(Error),
+    );
+  });
+
+  it("keeps downloaded /abs abstract when writing the abs cache fails", async () => {
+    const cache = makeCache();
+    cache.set.mockRejectedValue(new Error("EACCES: permission denied"));
+    const fetcher = {
+      fetchPaperHtml: vi.fn(async () => ({ ok: false, status: 404 })),
+      fetchSource: vi.fn(async () => ({ ok: false, status: 404 })),
+      fetchPaperAbsPage: vi.fn(
+        async () => '<html><body><blockquote class="abstract">Abstract: Preserved abs text.</blockquote></body></html>',
+      ),
+    };
+    const logger = new Logger("error");
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    const paperFetcher = new PaperContentFetcher(
+      fetcher as any,
+      cache as any,
+      logger,
+      markupParser,
+    );
+
+    const result = await paperFetcher.fetch("2606.13360", { ...opts, isDetail: false });
+
+    expect(result.abstractConclusion).toBe("## Abstract\nPreserved abs text.");
+    expect(result.fullTextFailure).not.toContain("EACCES");
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("abs cache write failed for 2606.13360"),
+      expect.any(Error),
+    );
+  });
 });
 
 describe("PaperContentFetcher.fetchListingAbstract", () => {

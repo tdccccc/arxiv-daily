@@ -11,6 +11,7 @@ import {
 import { DEFAULT_SETTINGS } from "../../src/settings/defaults";
 import type { StorageAdapter } from "../../src/core/adapters";
 import {
+  HOSTED_REQUEST_TIMEOUT_MS,
   HostedDeliveryError,
   sendViaHosted,
   startHostedEmailVerification,
@@ -773,5 +774,35 @@ describe("sendViaHosted provider stages", () => {
 
     expect(error).toBeInstanceOf(HostedDeliveryError);
     expect(error).toMatchObject({ notSent: false, ambiguous: true });
+  });
+
+  it("passes an explicit timeoutMs for hosted delivery and email verification", async () => {
+    const deliverHttp = vi.fn(async () => ({
+      status: 200,
+      headers: {},
+      bodyText: JSON.stringify({ ok: true }),
+    }));
+    await sendViaHosted({
+      http: { request: deliverHttp },
+      token: "device_token_hex",
+      request,
+    });
+    expect(deliverHttp).toHaveBeenCalledWith(
+      expect.objectContaining({ timeoutMs: HOSTED_REQUEST_TIMEOUT_MS }),
+    );
+
+    const verifyHttp = vi.fn(async () => ({
+      status: 200,
+      headers: {},
+      bodyText: JSON.stringify({ ok: true }),
+    }));
+    await startHostedEmailVerification({
+      http: { request: verifyHttp },
+      baseUrl: "https://configurable-relay.example",
+      email: "recipient@example.com",
+    });
+    expect(verifyHttp).toHaveBeenCalledWith(
+      expect.objectContaining({ timeoutMs: HOSTED_REQUEST_TIMEOUT_MS }),
+    );
   });
 });

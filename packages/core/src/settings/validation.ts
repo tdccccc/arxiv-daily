@@ -1,6 +1,11 @@
 import type { PluginSettings, Topic } from "./types";
 import { arxivCategories } from "./categories";
-import { DIRECTION_ID_MAX_LENGTH, DIRECTION_TEXT_MAX_LENGTH, TOPIC_TAG_MAX_LENGTH } from "./topics";
+import {
+  DIRECTION_ID_MAX_LENGTH,
+  DIRECTION_TEXT_MAX_LENGTH,
+  TOPIC_TAG_MAX_LENGTH,
+  isReservedTopicTag,
+} from "./topics";
 import { minutesFromHHMM } from "../utils/time";
 import { requireLoopbackSidecarUrl } from "../documents/sidecar-document-parser";
 import { hasControlCharacter } from "../utils/control-characters";
@@ -201,6 +206,8 @@ export function validateTopicsForReport(topics: readonly Topic[]): string[] {
     const tag = typeof topic.tag === "string" ? topic.tag.trim() : "";
     if (!tag) {
       reasons.push(`${label} tag is empty`);
+    } else if (isReservedTopicTag(tag)) {
+      reasons.push(`${label} tag "${tag}" is reserved for skipped papers; choose another tag`);
     } else if (tags.has(tag)) {
       reasons.push(`Duplicate topic tag: ${tag}`);
     } else {

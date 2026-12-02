@@ -210,6 +210,86 @@ describe("section-extractor", () => {
     expect(out).toContain("## Introduction");
     expect(out).not.toContain("## Notation");
   });
+
+  it("does not duplicate nested LaTeXML <section> text and extracts div.ltx_abstract", () => {
+    const html = `<html><body>
+      <article class="ltx_document">
+        <div class="ltx_abstract">
+          <h6 class="ltx_title ltx_title_abstract">Abstract</h6>
+          <p class="ltx_p">We present a new method with key contribution.</p>
+        </div>
+        <section class="ltx_section" id="S2">
+          <h2 class="ltx_title ltx_title_section">2 Methods</h2>
+          <div class="ltx_para"><p>Methods overview paragraph.</p></div>
+          <section class="ltx_subsection" id="S2.SS1">
+            <h3 class="ltx_title ltx_title_subsection">2.1 Model</h3>
+            <div class="ltx_para"><p>Model architecture details.</p></div>
+            <section class="ltx_subsubsection" id="S2.SS1.SSS1">
+              <h4 class="ltx_title ltx_title_subsubsection">2.1.1 Loss</h4>
+              <div class="ltx_para"><p>Loss function derivation.</p></div>
+            </section>
+          </section>
+          <section class="ltx_subsection" id="S2.SS2">
+            <h3 class="ltx_title ltx_title_subsection">2.2 Training</h3>
+            <div class="ltx_para"><p>Training schedule description.</p></div>
+            <section class="ltx_paragraph" id="S2.SS2.P1">
+              <h5 class="ltx_title ltx_title_paragraph">Hyperparameters.</h5>
+              <div class="ltx_para"><p>Batch size 64.</p></div>
+            </section>
+          </section>
+        </section>
+        <section class="ltx_section" id="S3">
+          <h2 class="ltx_title ltx_title_section">3 Results</h2>
+          <section class="ltx_subsection" id="S3.SS1">
+            <h3 class="ltx_title ltx_title_subsection">3.1 Main Benchmark</h3>
+            <div class="ltx_para"><p>Benchmark gain of 4.2 points.</p></div>
+          </section>
+        </section>
+      </article>
+    </body></html>`;
+
+    const out = extractSections(html, {
+      sectionCharLimit: 8000,
+      paperCharLimit: 50000,
+    }, markupParser);
+
+    expect(out).not.toBeNull();
+    expect(out).toMatch(/^## Abstract\nWe present a new method with key contribution\./);
+    expect(out).not.toContain("## Abstract\nAbstract ");
+    expect(out!.match(/Methods overview paragraph\./g)).toHaveLength(1);
+    expect(out!.match(/Model architecture details\./g)).toHaveLength(1);
+    expect(out!.match(/Loss function derivation\./g)).toHaveLength(1);
+    expect(out!.match(/Training schedule description\./g)).toHaveLength(1);
+    expect(out!.match(/Batch size 64\./g)).toHaveLength(1);
+    expect(out!.match(/Benchmark gain of 4\.2 points\./g)).toHaveLength(1);
+    expect(out).not.toContain("## 3 Results\n");
+    expect(out).toContain("## 3.1 Main Benchmark\nBenchmark gain of 4.2 points.");
+  });
+
+  it("still returns null when HTML contains only div.ltx_abstract and no body headings", () => {
+    const html = `<html><body>
+      <div class="ltx_abstract">
+        <h6 class="ltx_title ltx_title_abstract">Abstract</h6>
+        <p>Only an abstract, no rendered sections.</p>
+      </div>
+    </body></html>`;
+
+    expect(
+      extractSections(html, { sectionCharLimit: 8000, paperCharLimit: 50000 }, markupParser),
+    ).toBeNull();
+  });
+
+  it("strips ltx_title_abstract label in extractAbstractConclusion", () => {
+    const html = `<html><body>
+      <div class="ltx_abstract">
+        <h6 class="ltx_title ltx_title_abstract">Abstract</h6>
+        <p>Key finding without repeated heading label.</p>
+      </div>
+    </body></html>`;
+
+    const out = extractAbstractConclusion(html, { sectionCharLimit: 8000 }, markupParser);
+    expect(out).toBe("## Abstract\nKey finding without repeated heading label.");
+  });
 });
 
 describe("extractAbsPageAbstract", () => {

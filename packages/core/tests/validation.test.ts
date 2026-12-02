@@ -369,6 +369,19 @@ describe("validateFilterConfig topic constraints of the daily report", () => {
 
     expect(r.reasons).toHaveLength(3);
   });
+
+  it.each(["skip", "SKIP", "  Skip  "])("rejects the reserved %j topic tag", (reservedTag) => {
+    const r = withTopics([topic("Skip Connections", reservedTag)]);
+
+    expect(r.ok).toBe(false);
+    expect(r.reasons).toEqual([
+      `Topic 1 tag "${reservedTag.trim()}" is reserved for skipped papers; choose another tag`,
+    ]);
+  });
+
+  it("allows tags that merely contain or extend 'skip'", () => {
+    expect(withTopics([topic("Skip", "skip-topic"), topic("Skip Connections", "skip-connections")]).ok).toBe(true);
+  });
 });
 
 describe("advanced default char limits", () => {

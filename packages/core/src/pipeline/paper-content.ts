@@ -180,7 +180,7 @@ export class PaperContentFetcher {
   private async loadAbsPage(
     arxivId: string,
     signal: AbortSignal | undefined,
-    opts: { tolerateCacheWriteFailure: boolean },
+    opts: { tolerateCacheWriteFailure: boolean; warnOnCacheWriteFailure?: boolean },
   ): Promise<{ html: string; fromNetwork: boolean }> {
     const absKey = `abs/${arxivId}`;
     const cached = await this.cache.get(absKey, "abs");
@@ -189,7 +189,10 @@ export class PaperContentFetcher {
     try {
       await this.cache.set(absKey, "abs", html);
     } catch (e) {
-      if (!opts.tolerateCacheWriteFailure) throw e;
+      if (isCancellationError(e) || !opts.tolerateCacheWriteFailure) throw e;
+      if (opts.warnOnCacheWriteFailure) {
+        this.logger.warn(`paper-content: abs cache write failed for ${arxivId}`, e);
+      }
     }
     return { html, fromNetwork: true };
   }
@@ -199,7 +202,10 @@ export class PaperContentFetcher {
     signal?: AbortSignal,
   ): Promise<{ abstract: string; failure?: string }> {
     try {
-      const page = await this.loadAbsPage(arxivId, signal, { tolerateCacheWriteFailure: false });
+      const page = await this.loadAbsPage(arxivId, signal, {
+        tolerateCacheWriteFailure: true,
+        warnOnCacheWriteFailure: true,
+      });
       const text = extractAbsPageAbstract(page.html, this.markupParser) || "N/A";
       return { abstract: `## Abstract\n${text}` };
     } catch (e) {
@@ -241,7 +247,12 @@ export class PaperContentFetcher {
             reason: `arXiv source for ${arxivId} is too large to use (${source.byteLength} bytes)`,
           };
         }
-        await this.writeCachedSource(arxivId, source);
+        try {
+          await this.writeCachedSource(arxivId, source);
+        } catch (error) {
+          if (isCancellationError(error)) throw error;
+          this.logger.warn(`paper-content: source cache write failed for ${arxivId}`, error);
+        }
       }
     } catch (e) {
       if (isCancellationError(e)) throw e;

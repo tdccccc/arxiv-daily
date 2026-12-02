@@ -298,11 +298,14 @@ describe("SchedulerService", () => {
     }
   });
 
-  it("does not refresh recent dates when today is already done", async () => {
+  it("does not refresh recent dates when the 5-day lookback window is settled", async () => {
     const store = makeStore();
     await store.load();
-    await store.setRunning("2026-05-11");
-    await store.setCompleted("2026-05-11", 5);
+    // Lookback from Mon 2026-05-11: Mon 05-11, Sun 05-10, Sat 05-09, Fri 05-08, Thu 05-07.
+    for (const date of ["2026-05-11", "2026-05-08", "2026-05-07"]) {
+      await store.setRunning(date);
+      await store.setCompleted(date, 5);
+    }
     const recentDates = { refresh: vi.fn(async () => undefined) };
     const runForDate = vi.fn().mockResolvedValue({ kind: "completed", papersWritten: 1 });
     const svc = new SchedulerService({
@@ -1423,11 +1426,14 @@ describe("SchedulerService", () => {
 
   // --- Behavior pinning tests (must stay green through refactor) ---
 
-  it("PIN: tick() skips lookback entirely when today is already done", async () => {
+  it("PIN: tick() stays idle with zero arXiv polling once the 5-day lookback window is settled", async () => {
     const store = makeStore();
     await store.load();
     await store.setRunning("2026-05-11");
     await store.setCompleted("2026-05-11", 5);
+    await store.setSkipped("2026-05-08", "skipped by user");
+    await store.setRunning("2026-05-07");
+    await store.setFailed("2026-05-07", "permanent", "missing");
     const recentDates = { refresh: vi.fn(async () => undefined) };
     const runForDate = vi.fn().mockResolvedValue({ kind: "completed", papersWritten: 1 });
     const svc = new SchedulerService({
@@ -1445,6 +1451,91 @@ describe("SchedulerService", () => {
     await svc.tick();
     expect(recentDates.refresh).not.toHaveBeenCalled();
     expect(runForDate).not.toHaveBeenCalled();
+  });
+
+  it("tick() still recovers pending and retry-due lookback days even after today is done", async () => {
+    const fixedNow = new Date("2026-05-11T05:00:00Z"); // Mon 13:00 Shanghai
+    const store = makeStore();
+    await store.load();
+    await store.replaceAll({
+      "2026-05-11": { status: "completed", attempts: 1, lastAttempt: fixedNow.getTime() - 60_000, papersWritten: 5 },
+      // Fri 2026-05-08 failed transiently 5 minutes ago (within 20m backoff).
+      "2026-05-08": { status: "failed_transient", attempts: 1, lastAttempt: fixedNow.getTime() - 5 * 60_000, error: "429" },
+      // Thu 2026-05-07 is already completed.
+      "2026-05-07": { status: "completed", attempts: 1, lastAttempt: fixedNow.getTime() - 86_400_000, papersWritten: 2 },
+    });
+    let currentNow = fixedNow;
+    const recentDates = { refresh: vi.fn(async () => undefined) };
+    const runForDate = vi.fn().mockResolvedValue({ kind: "completed", papersWritten: 3 });
+    const svc = new SchedulerService({
+      getSettings: () => ({
+        ...DEFAULT_SETTINGS,
+        schedule: {
+          ...DEFAULT_SETTINGS.schedule,
+          enabled: true,
+          runAtLocal: "09:00",
+          runUntilLocal: "18:00",
+          tickIntervalMin: 20,
+        },
+      }),
+      store,
+      lock: new RunLock(),
+      runForDate,
+      logger: new Logger("error"),
+      now: () => currentNow,
+      recentDates,
+    });
+
+    // While 2026-05-08 is still in transient retry backoff, tick() avoids polling arXiv.
+    await svc.tick();
+    expect(recentDates.refresh).not.toHaveBeenCalled();
+    expect(runForDate).not.toHaveBeenCalled();
+
+    // Once backoff elapses (21 minutes after failure), tick() wakes and retries 2026-05-08.
+    currentNow = new Date(fixedNow.getTime() + 16 * 60_000);
+    await svc.tick();
+    expect(recentDates.refresh).toHaveBeenCalledTimes(1);
+    expect(runForDate).toHaveBeenCalledTimes(1);
+    expect(runForDate).toHaveBeenCalledWith("2026-05-08", undefined, { retryTransportFallbacks: true });
+    expect(store.get("2026-05-08").status).toBe("completed");
+
+    // Once all lookback weekdays are settled, subsequent ticks stay idle without polling.
+    recentDates.refresh.mockClear();
+    runForDate.mockClear();
+    await svc.tick();
+    expect(recentDates.refresh).not.toHaveBeenCalled();
+    expect(runForDate).not.toHaveBeenCalled();
+  });
+
+  it("tick() runs a genuinely pending lookback day after today is already done", async () => {
+    const fixedNow = new Date("2026-05-11T05:00:00Z"); // Mon 13:00 Shanghai
+    const store = makeStore();
+    await store.load();
+    await store.setRunning("2026-05-11");
+    await store.setCompleted("2026-05-11", 4);
+    await store.setRunning("2026-05-07");
+    await store.setCompleted("2026-05-07", 2);
+    // 2026-05-08 (Fri) remains pending.
+    const recentDates = { refresh: vi.fn(async () => undefined) };
+    const runForDate = vi.fn().mockResolvedValue({ kind: "completed", papersWritten: 1 });
+    const svc = new SchedulerService({
+      getSettings: () => ({
+        ...DEFAULT_SETTINGS,
+        schedule: { ...DEFAULT_SETTINGS.schedule, enabled: true, runAtLocal: "09:00", runUntilLocal: "18:00" },
+      }),
+      store,
+      lock: new RunLock(),
+      runForDate,
+      logger: new Logger("error"),
+      now: () => fixedNow,
+      recentDates,
+    });
+
+    await svc.tick();
+    expect(recentDates.refresh).toHaveBeenCalledTimes(1);
+    expect(runForDate).toHaveBeenCalledTimes(1);
+    expect(runForDate).toHaveBeenCalledWith("2026-05-08", undefined, { retryTransportFallbacks: true });
+    expect(store.get("2026-05-08").status).toBe("completed");
   });
 
   it("PIN: tickTodayScheduled() runs today AND refreshes recentDates when inside window", async () => {

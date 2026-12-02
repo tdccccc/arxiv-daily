@@ -23,6 +23,8 @@ import {
  * that keeps trickling bytes (so never goes idle) still ends here.
  */
 const LLM_TIMEOUT_MS = 300_000; // 5 minutes
+/** Bounded timeout for interactive setup probes (testConnection, fetchModels). */
+export const LLM_PROBE_TIMEOUT_MS = 30_000;
 /**
  * Longest silence allowed on the wire while a response streams. With a host
  * that implements `HttpClient.requestStream` (the Node host) this acts on
@@ -271,7 +273,10 @@ export class LlmClient {
     this.logger.addSensitiveValues?.([settings.apiKey]);
   }
 
-  async testConnection(): Promise<{ success: boolean; error?: string }> {
+  async testConnection(
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<{ success: boolean; error?: string }> {
+    const timeoutMs = opts.timeoutMs ?? LLM_PROBE_TIMEOUT_MS;
     try {
       // The same generation parameters a real call sends (thinking, reasoning
       // effort, token budget), so a provider that rejects any of them fails
@@ -283,14 +288,16 @@ export class LlmClient {
         ...generationParameters(this.settings, {}, this.settings.thinkingMode ? undefined : 64),
         model: this.settings.model,
         messages: [{ role: "user", content: "Hello" }],
-      }, (body) => this.postChatJson(body));
+      }, (body) => this.postChatJson(body, opts.signal, timeoutMs));
       return { success: true };
     } catch (e) {
       return { success: false, error: this.safeError(e).message };
     }
   }
 
-  async fetchModels(): Promise<string[]> {
+  async fetchModels(
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<string[]> {
     const baseUrl = stripTrailingSlashes(this.settings.baseUrl);
     const apiKey = this.settings.apiKey;
 
@@ -298,10 +305,12 @@ export class LlmClient {
       throw new Error("Please fill in API Base URL and API Key first");
     }
 
+    const timeoutMs = opts.timeoutMs ?? LLM_PROBE_TIMEOUT_MS;
     const candidates = buildModelUrlCandidates(baseUrl);
     let lastError: unknown;
 
     for (const url of candidates) {
+      throwIfCancelled(opts.signal);
       try {
         // The same credentials header as chat: Anthropic's own endpoint takes
         // x-api-key plus anthropic-version, not a Bearer token.
@@ -309,12 +318,15 @@ export class LlmClient {
           url,
           method: "GET",
           headers: this.chatHeaders(),
+          timeoutMs,
+          signal: opts.signal,
         });
         if (res.status >= 200 && res.status < 300) {
           return this.parseModelList(JSON.parse(res.bodyText));
         }
         throw createStatusError(res.status, res.bodyText, [apiKey]);
       } catch (e) {
+        if (isCancellationError(e)) throw e;
         lastError = e;
         // Try next candidate
         continue;
@@ -482,8 +494,9 @@ export class LlmClient {
   private async postChatJson(
     body: Record<string, unknown>,
     signal?: AbortSignal,
+    timeoutMs: number = LLM_TIMEOUT_MS,
   ): Promise<unknown> {
-    const res = await this.requestChat(body, false, signal);
+    const res = await this.requestChat(body, false, signal, timeoutMs);
     return JSON.parse(res);
   }
 
@@ -559,7 +572,11 @@ export class LlmClient {
     }
   }
 
-  private chatRequest(body: Record<string, unknown>, signal?: AbortSignal): HttpRequest {
+  private chatRequest(
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+    timeoutMs: number = LLM_TIMEOUT_MS,
+  ): HttpRequest {
     let requestBody: Record<string, unknown> = { ...body };
     if (usesNativeAnthropic(this.settings)) {
       const { messages, stream_options: _streamOptions, ...parameters } = requestBody;
@@ -577,7 +594,7 @@ export class LlmClient {
       method: "POST",
       headers: this.chatHeaders(),
       body: JSON.stringify(requestBody),
-      timeoutMs: LLM_TIMEOUT_MS,
+      timeoutMs,
       signal,
     };
   }
@@ -586,8 +603,9 @@ export class LlmClient {
     body: Record<string, unknown>,
     stream: boolean,
     signal?: AbortSignal,
+    timeoutMs: number = LLM_TIMEOUT_MS,
   ): Promise<string> {
-    const res = await this.http.request(this.chatRequest({ ...body, stream }, signal));
+    const res = await this.http.request(this.chatRequest({ ...body, stream }, signal, timeoutMs));
     if (res.status < 200 || res.status >= 300) {
       throw createStatusError(res.status, res.bodyText, [this.settings.apiKey]);
     }

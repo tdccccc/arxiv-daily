@@ -12,6 +12,7 @@ import {
  * Override via settings.email.hostedBaseUrl if needed.
  */
 export const DEFAULT_HOSTED_DELIVERY_BASE_URL = "https://mail.arxiv-daily.top";
+export const HOSTED_REQUEST_TIMEOUT_MS = 30_000;
 
 export class HostedDeliveryError extends Error {
   constructor(
@@ -66,6 +67,7 @@ export async function startHostedEmailVerification(opts: {
   http: HttpClient;
   baseUrl?: string;
   email: string;
+  timeoutMs?: number;
   signal?: AbortSignal;
 }): Promise<void> {
   if (!OFFICIAL_DELIVERY_AVAILABLE) {
@@ -86,6 +88,7 @@ export async function startHostedEmailVerification(opts: {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email }),
+      timeoutMs: opts.timeoutMs ?? HOSTED_REQUEST_TIMEOUT_MS,
       signal: opts.signal,
     });
   } catch (error) {
@@ -108,6 +111,7 @@ export async function sendViaHosted(opts: {
   baseUrl?: string;
   token: string;
   request: HostedDeliverRequest;
+  timeoutMs?: number;
   signal?: AbortSignal;
   beforeProviderAttempt?: () => Promise<void>;
   onProviderInvocation?: () => void;
@@ -152,6 +156,7 @@ export async function sendViaHosted(opts: {
         text: opts.request.text,
         digest: opts.request.digest,
       }),
+      timeoutMs: opts.timeoutMs ?? HOSTED_REQUEST_TIMEOUT_MS,
       signal: opts.signal,
     });
   } catch (error) {

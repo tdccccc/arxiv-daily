@@ -185,4 +185,18 @@ describe("acceptProposedTopics", () => {
   it("exposes consistent name normalization for the review surface", () => {
     expect(topicNameKey("  Photometric REDSHIFTS  ")).toBe(topicNameKey("photometric redshifts"));
   });
+
+  it("never derives the reserved 'skip' tag when accepting a topic named Skip", () => {
+    const result = acceptProposedTopics({
+      ...identity,
+      existingTopics: [],
+      topics: [proposed("skip-proposal", "Skip", ["Skip connection architectures"])],
+    });
+    expect(result.topics[0]!.tag).toBe("skip-topic");
+    expect(validateFilterConfig({
+      ...DEFAULT_SETTINGS,
+      llm: { ...DEFAULT_SETTINGS.llm, apiKey: "x" },
+      arxiv: { ...DEFAULT_SETTINGS.arxiv, topics: result.topics },
+    }, {}).ok).toBe(true);
+  });
 });
