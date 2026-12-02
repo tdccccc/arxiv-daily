@@ -8,6 +8,7 @@ import {
   collectIndexedDetailSummaryRefs,
   dashboardHistoryPathSet,
   dashboardOccurrenceProvenanceLines,
+  defaultSortDirection,
   deferDashboardAction,
   executeObsidianCommand,
   bindSearchClearButton,
@@ -599,6 +600,56 @@ describe("HubModal tabs", () => {
     expect(loggerText).toContain("paper_index_unavailable");
     expect(loggerText).not.toContain(privateMarker);
     expect(loggerText).not.toContain(privateCauseMarker);
+  });
+
+  it("pins the log-level filter bar above the scrollable body and resets body scrollTop on refresh", () => {
+    const plugin = {
+      settings: DEFAULT_SETTINGS,
+      manifest: { version: "0.6.7" },
+      stateStore: { snapshot: vi.fn(() => ({})) },
+      runHistoryStore: { readLatest: vi.fn(async () => []) },
+      logger: {
+        warn: vi.fn(),
+        error: vi.fn(),
+        getBuffer: vi.fn(() => [
+          "2026-07-03 09:00:00.000 [INFO] first",
+          "2026-07-03 09:00:01.000 [ERROR] latest",
+        ]),
+        clearBuffer: vi.fn(),
+      },
+    };
+    const modal = new HubModal({} as any, plugin as any);
+    modal.onOpen();
+
+    const children = Array.from(modal.contentEl.children);
+    const tabsIndex = children.findIndex((el) => el.classList.contains("arxiv-daily-hub-modal__tabs"));
+    const levelIndex = children.findIndex((el) => el.classList.contains("arxiv-daily-hub-modal__level-filter"));
+    const bodyIndex = children.findIndex((el) => el.classList.contains("arxiv-daily-hub-modal__body"));
+    const levelRow = children[levelIndex] as HTMLElement;
+    const body = children[bodyIndex] as HTMLElement;
+
+    expect(tabsIndex).toBeGreaterThanOrEqual(0);
+    expect(levelIndex).toBeGreaterThan(tabsIndex);
+    expect(bodyIndex).toBeGreaterThan(levelIndex);
+    expect(body.contains(levelRow)).toBe(false);
+    expect(levelRow.classList.contains("arxiv-daily-hub-modal__level-filter--hidden")).toBe(false);
+
+    // Scrolling the actual scroll container (.arxiv-daily-hub-modal__body)
+    // resets back to the top (newest log) when filtering or refreshing.
+    body.scrollTop = 240;
+    const refreshBtn = Array.from(modal.contentEl.querySelectorAll<HTMLButtonElement>("button"))
+      .find((btn) => btn.textContent === "Refresh")!;
+    refreshBtn.click();
+    expect(body.scrollTop).toBe(0);
+
+    // Switching away from Logs hides the filter bar and resets body scroll.
+    body.scrollTop = 180;
+    const stateTab = modal.contentEl.querySelector<HTMLButtonElement>("#arxiv-daily-hub-modal-tab-state")!;
+    stateTab.click();
+    expect(levelRow.classList.contains("arxiv-daily-hub-modal__level-filter--hidden")).toBe(true);
+    expect(body.scrollTop).toBe(0);
+
+    modal.onClose();
   });
 });
 
@@ -1237,13 +1288,21 @@ describe("dashboard similar-papers library option", () => {
     expect(search).not.toHaveBeenCalled();
   });
 
-  it("queries with title and abstract once a library is connected", () => {
-    const view = makeView({ connection: "authorized" });
+  it("queries with title and abstract once a library is connected and forwards AbortSignal", async () => {
+    const search = vi.fn(async () => []);
+    const view = makeView({ connection: "authorized", search });
 
     const library = view.buildLibrarySimilarOption(entry);
 
     expect(library).toBeDefined();
     expect(library.query).toBe("A paper\n\nAn abstract.");
+
+    const controller = new AbortController();
+    await library.load({ signal: controller.signal });
+    expect(search).toHaveBeenCalledWith("A paper\n\nAn abstract.", {
+      lexicalQueryText: "A paper",
+      signal: controller.signal,
+    });
   });
 });
 
@@ -1495,5 +1554,125 @@ describe("dashboard batch selection hygiene", () => {
     expect(trashFile).toHaveBeenCalledWith(vaultFiles[visiblePath]!.file);
     expect((await store.get(visibleId))?.detail).toBe(false);
     expect((await store.get(hiddenId))?.detail).toBe(true);
+  });
+});
+
+describe("dashboard sort natural directions", () => {
+  it("defaults each sort key to its natural direction", () => {
+    expect(defaultSortDirection("published")).toBe("desc");
+    expect(defaultSortDirection("relevance")).toBe("desc");
+    expect(defaultSortDirection("priority")).toBe("asc");
+    expect(defaultSortDirection("title")).toBe("asc");
+    expect(defaultSortDirection("topic")).toBe("asc");
+  });
+
+  it("resets direction to the newly selected key's natural direction on dropdown change", () => {
+    const view = makeView();
+    view.entries = [];
+    view.query = { tab: "all" }; // defaults to priority (asc)
+    vi.spyOn(view, "renderCurrentResults").mockImplementation(() => {});
+
+    const host = document.createElement("div");
+    view.renderSortControl(host);
+    const select = host.querySelector("select") as HTMLSelectElement;
+    expect(select.value).toBe("priority");
+
+    // Switching from priority (asc) -> published must default to desc (newest first).
+    select.value = "published";
+    select.dispatchEvent(new Event("change"));
+    expect(view.query.sort).toEqual({ key: "published", direction: "desc" });
+
+    // Switching from published (desc) -> title must default to asc (A -> Z).
+    const host2 = document.createElement("div");
+    view.renderSortControl(host2);
+    const select2 = host2.querySelector("select") as HTMLSelectElement;
+    select2.value = "title";
+    select2.dispatchEvent(new Event("change"));
+    expect(view.query.sort).toEqual({ key: "title", direction: "asc" });
+
+    // Switching from title (asc) -> relevance must default to desc (most relevant first).
+    const host3 = document.createElement("div");
+    view.renderSortControl(host3);
+    const select3 = host3.querySelector("select") as HTMLSelectElement;
+    select3.value = "relevance";
+    select3.dispatchEvent(new Event("change"));
+    expect(view.query.sort).toEqual({ key: "relevance", direction: "desc" });
+
+    // Switching from relevance (desc) -> priority must default to asc (starred first).
+    const host4 = document.createElement("div");
+    view.renderSortControl(host4);
+    const select4 = host4.querySelector("select") as HTMLSelectElement;
+    select4.value = "priority";
+    select4.dispatchEvent(new Event("change"));
+    expect(view.query.sort).toEqual({ key: "priority", direction: "asc" });
+  });
+});
+
+describe("dashboard openPdf local existence check", () => {
+  function mockActiveWindowOpen() {
+    const openSpy = vi.fn();
+    const prev = Object.getOwnPropertyDescriptor(window, "activeWindow");
+    Object.defineProperty(window, "activeWindow", {
+      value: { open: openSpy },
+      configurable: true,
+    });
+    return {
+      openSpy,
+      restore: () => {
+        if (prev) Object.defineProperty(window, "activeWindow", prev);
+        else delete (window as unknown as { activeWindow?: unknown }).activeWindow;
+      },
+    };
+  }
+
+  it("opens existing local PDF via workspace.openLinkText", async () => {
+    const view = makeView();
+    const openLinkText = vi.fn().mockResolvedValue(undefined);
+    const { openSpy, restore } = mockActiveWindowOpen();
+    try {
+      view.plugin.app.workspace = { openLinkText };
+      view.plugin.app.vault = {
+        getAbstractFileByPath: vi.fn((path: string) =>
+          path === "arxiv-daily/pdfs/2606.00001.pdf"
+            ? new TFile("arxiv-daily/pdfs/2606.00001.pdf")
+            : null,
+        ),
+        adapter: { exists: vi.fn(async () => false) },
+      };
+
+      await view.openPdf(indexedPaper("2606.00001", { pdfPath: "arxiv-daily/pdfs/2606.00001.pdf" }));
+
+      expect(openLinkText).toHaveBeenCalledWith("arxiv-daily/pdfs/2606.00001.pdf", "", false);
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      restore();
+    }
+  });
+
+  it("falls back to online arXiv PDF without calling openLinkText when local pdfPath is missing", async () => {
+    const view = makeView();
+    const openLinkText = vi.fn().mockResolvedValue(undefined);
+    const { openSpy, restore } = mockActiveWindowOpen();
+    try {
+      view.plugin.app.workspace = { openLinkText };
+      view.plugin.app.vault = {
+        getAbstractFileByPath: vi.fn(() => null),
+        adapter: { exists: vi.fn(async () => false) },
+      };
+
+      await view.openPdf(indexedPaper("2606.00001", { pdfPath: "arxiv-daily/pdfs/2606.00001.pdf" }));
+
+      expect(openLinkText).not.toHaveBeenCalled();
+      expect(view.plugin.logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining("local PDF missing"),
+      );
+      expect(openSpy).toHaveBeenCalledWith(
+        "https://arxiv.org/pdf/2606.00001",
+        "_blank",
+        "noopener",
+      );
+    } finally {
+      restore();
+    }
   });
 });

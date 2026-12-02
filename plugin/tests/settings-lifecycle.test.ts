@@ -3,6 +3,11 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import {
+  authorizeLibraryConnection,
+  createEmptyPersonalLibraryCatalog,
+  createLibraryConnection,
+  createPersonalLibraryIdentificationFingerprint,
+  createPersonalLibraryScopeFingerprint,
   DailyFilterCheckpointStore,
   FilterDecisionRecordStore,
   DailySummaryCheckpointStore,
@@ -1483,5 +1488,358 @@ describe("legacy run state in data.json", () => {
     internals.pendingLegacyRunState = {};
     await internals.persistSettings();
     expect(saved.at(-1)).not.toHaveProperty("runState");
+  });
+});
+
+describe("Sprint 2 lifecycle, diagnostics, direction progress, and metadata retry rescan", () => {
+  it("calls settingsTab.hide() during plugin onunload()", () => {
+    const plugin = new ArxivDailyPlugin();
+    const hide = vi.fn();
+    Object.assign(plugin, {
+      settingsTab: { hide },
+      scheduler: { stop: vi.fn() },
+    });
+
+    plugin.onunload();
+
+    expect(hide).toHaveBeenCalledOnce();
+  });
+
+  it("tracks diagnoseFullTextRuntime in operations, cancels cleanly on unload without loading embeddings, and never clobbers another active task's progress", async () => {
+    // Part A: unload mid-diagnostic aborts before buildEmbeddingModel()
+    const plugin = new ArxivDailyPlugin();
+    const buildEmbeddingModel = vi.fn();
+    const progress = {
+      setTask: vi.fn(),
+      setComplete: vi.fn(),
+      setError: vi.fn(),
+      setIdle: vi.fn(),
+      setDisabled: vi.fn(),
+    };
+    let resolvePdfJs!: (value: unknown) => void;
+    Object.assign(plugin, {
+      settings: structuredClone(DEFAULT_SETTINGS),
+      logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      progress,
+      diagnosePdfJs: vi.fn(async (_conn: unknown, signal?: AbortSignal) => {
+        expect(plugin.operations.snapshot()).toHaveLength(1);
+        await new Promise((resolve) => { resolvePdfJs = resolve; });
+        if (signal?.aborted) throw new Error("aborted");
+        return {
+          status: "skipped",
+          loadPdfJsResolved: true,
+          loaderReturnedLib: true,
+          windowPdfJsLibPresent: true,
+        };
+      }),
+      buildEmbeddingModel,
+    });
+
+    const diagPromise = plugin.diagnoseFullTextRuntime();
+    await vi.waitFor(() => expect(resolvePdfJs).toBeDefined());
+    plugin.onunload();
+    resolvePdfJs(undefined);
+
+    await expect(diagPromise).rejects.toThrow();
+    expect(buildEmbeddingModel).not.toHaveBeenCalled();
+    expect(plugin.operations.snapshot()).toEqual([]);
+
+    // Part B: another operation starts while diagnostics is running -> status bar is not clobbered
+    const plugin2 = new ArxivDailyPlugin();
+    const progress2 = {
+      setTask: vi.fn(),
+      setComplete: vi.fn(),
+      setError: vi.fn(),
+      setIdle: vi.fn(),
+      setDisabled: vi.fn(),
+    };
+    let otherOp: ReturnType<OperationRegistry["begin"]> | undefined;
+    Object.assign(plugin2, {
+      settings: structuredClone(DEFAULT_SETTINGS),
+      logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      progress: progress2,
+      diagnosePdfJs: vi.fn(async () => {
+        // Another task begins while pdf.js check is running.
+        otherOp = plugin2.operations.begin("daily-run", "Daily run");
+        return {
+          status: "skipped",
+          loadPdfJsResolved: true,
+          loaderReturnedLib: true,
+          windowPdfJsLibPresent: true,
+        };
+      }),
+      diagnoseEmbedding: vi.fn(async () => ({
+        status: "pass",
+        mode: "local",
+        modelId: "local",
+        dimension: 384,
+      })),
+    });
+
+    await plugin2.diagnoseFullTextRuntime();
+    otherOp?.finish();
+
+    expect(progress2.setTask).toHaveBeenCalledTimes(1); // Only initial check when sole active op
+    expect(progress2.setComplete).not.toHaveBeenCalled();
+    expect(plugin2.operations.snapshot()).toEqual([]);
+  });
+
+  it("keeps generatePersonalLibraryDirections out of the status bar when caller supplies onProgress or another operation is active", async () => {
+    function makeDirectionsPlugin() {
+      const settings = structuredClone(DEFAULT_SETTINGS);
+      settings.embedding.mode = "local";
+      const connection = authorizeLibraryConnection(
+        createLibraryConnection("/private/library", "1:2"),
+        { llmBaseUrl: settings.llm.baseUrl },
+      );
+      const catalog = createEmptyPersonalLibraryCatalog(
+        createPersonalLibraryScopeFingerprint({ rootIdentity: "1:2", eligibleExtensions: [".pdf"] }),
+        createPersonalLibraryIdentificationFingerprint([".pdf"]),
+      );
+      const progress = {
+        setTask: vi.fn(),
+        setComplete: vi.fn(),
+        setError: vi.fn(),
+        setIdle: vi.fn(),
+        setDisabled: vi.fn(),
+      };
+      const plugin = Object.create(ArxivDailyPlugin.prototype) as ArxivDailyPlugin;
+      Object.assign(plugin, {
+        settings,
+        logger: { warn: vi.fn(), error: vi.fn(), setSensitiveValues: vi.fn() },
+        host: { storage: {}, http: {}, markupParser: {} },
+        progress,
+        operations: new OperationRegistry(),
+        libraryConnection: connection,
+        libraryCatalog: catalog,
+        libraryProposal: null,
+        libraryConnectionRevision: 0,
+        libraryOutputRevision: 0,
+        libraryMutationQueue: Promise.resolve(),
+        libraryIndexedPapers: [{ paperKey: `file:sha256:${"1".repeat(64)}`, title: "Paper" }],
+        buildPersonalLibraryProfileStores: () => ({ proposal: {} }),
+        buildFullTextKnowledgeBaseStore: () => {
+          throw new Error("kb failure");
+        },
+      });
+      return { plugin, progress };
+    }
+
+    // 1. Caller supplied onProgress -> must not call progress.setError
+    const first = makeDirectionsPlugin();
+    await expect(
+      first.plugin.generatePersonalLibraryDirections(vi.fn()),
+    ).rejects.toThrow("kb failure");
+    expect(first.progress.setError).not.toHaveBeenCalled();
+    expect(first.progress.setComplete).not.toHaveBeenCalled();
+
+    // 2. Another active operation -> must not call progress.setError or setTask
+    const second = makeDirectionsPlugin();
+    const other = second.plugin.operations.begin("daily-run", "Daily run");
+    try {
+      second.plugin.proposalProgressReporter()({ phase: "reading", completed: 0, total: 1 });
+      expect(second.progress.setTask).not.toHaveBeenCalled();
+      await expect(second.plugin.generatePersonalLibraryDirections()).rejects.toThrow("kb failure");
+      expect(second.progress.setError).not.toHaveBeenCalled();
+      expect(second.progress.setComplete).not.toHaveBeenCalled();
+    } finally {
+      other.finish();
+    }
+
+    // 3. nothing-new branch with caller onProgress -> must not call progress.setComplete
+    const third = makeDirectionsPlugin();
+    third.plugin.settings.arxiv.topics = [
+      normalizeTopic({
+        id: "t1",
+        name: "Agents",
+        tag: "agents",
+        detail: false,
+        directions: [{ id: "d1", text: "Tool-using agents", origin: "manual" }],
+      }),
+    ];
+    const thirdCatalog = (third.plugin as any).libraryCatalog;
+    (third.plugin as any).libraryProposal = {
+      schemaVersion: 6,
+      revision: 1,
+      proposalId: "p-1",
+      scopeFingerprint: thirdCatalog.scopeFingerprint,
+      identificationFingerprint: thirdCatalog.identificationFingerprint,
+      catalogInputPapers: [],
+      accountedPaperKeys: [],
+      topics: [],
+    };
+    (third.plugin as any).buildFullTextKnowledgeBaseStore = () => ({
+      loadManifest: async () => ({
+        schemaVersion: 1,
+        revision: 1,
+        scopeFingerprint: thirdCatalog.scopeFingerprint,
+        identificationFingerprint: thirdCatalog.identificationFingerprint,
+        modelId: "local",
+        dimension: 384,
+        updatedAt: "2026-09-01T00:00:00.000Z",
+        papers: {},
+      }),
+    });
+    const res = await third.plugin.generatePersonalLibraryDirections(vi.fn(), undefined, {
+      scope: "new-papers",
+    });
+    expect(res).toEqual({ outcome: "nothing-new" });
+    expect(third.progress.setComplete).not.toHaveBeenCalled();
+
+    // 4. nothing-new branch while another operation is active -> must not call progress.setComplete
+    const otherThird = third.plugin.operations.begin("daily-run", "Daily run");
+    try {
+      const resBusy = await third.plugin.generatePersonalLibraryDirections(undefined, undefined, {
+        scope: "new-papers",
+      });
+      expect(resBusy).toEqual({ outcome: "nothing-new" });
+      expect(third.progress.setComplete).not.toHaveBeenCalled();
+    } finally {
+      otherThird.finish();
+    }
+
+    // 5. nothing-new branch when sole active operation without caller onProgress -> DOES call progress.setComplete
+    const resOwned = await third.plugin.generatePersonalLibraryDirections(undefined, undefined, {
+      scope: "new-papers",
+    });
+    expect(resOwned).toEqual({ outcome: "nothing-new" });
+    expect(third.progress.setComplete).toHaveBeenCalledWith(
+      "No new library papers to add to the direction suggestions",
+    );
+  });
+
+  it("rescans before indexing when the unchanged folder still has metadata-fetch-failed catalog entries", async () => {
+    const storageFiles = new Map<string, string>();
+    const storage: StorageAdapter = {
+      normalizePath: (path) => path.replace(/\\/g, "/"),
+      exists: async (path) => storageFiles.has(path),
+      readText: async (path) => {
+        const value = storageFiles.get(path);
+        if (value === undefined) throw new Error(`missing ${path}`);
+        return value;
+      },
+      writeText: async (path, content) => { storageFiles.set(path, content); },
+      writeTextAtomic: async (path, content) => { storageFiles.set(path, content); },
+      mkdir: async () => {},
+      rename: async (from, to) => {
+        storageFiles.set(to, storageFiles.get(from)!);
+        storageFiles.delete(from);
+      },
+      remove: async (path) => { storageFiles.delete(path); },
+    };
+    const settings = structuredClone(DEFAULT_SETTINGS);
+    const connection = createLibraryConnection("/private/library", "1:2");
+    const scopeFingerprint = createPersonalLibraryScopeFingerprint({
+      rootIdentity: connection.rootIdentity,
+      eligibleExtensions: connection.eligibleExtensions,
+    });
+    const identificationFingerprint = createPersonalLibraryIdentificationFingerprint(
+      connection.eligibleExtensions,
+    );
+    const entries = [{ path: "2601.00001.pdf", size: 100, mtimeMs: 12, type: "file" as const }];
+    const fetchMetadataByIds = vi.fn()
+      .mockRejectedValueOnce(new Error("arXiv temporarily unavailable"))
+      .mockResolvedValueOnce(new Map([
+        ["2601.00001", {
+          title: "Recovered Paper",
+          authorNames: ["A. Author"],
+          abstract: "Abstract of recovered paper.",
+          published: "2026-08-01T00:00:00Z",
+          updated: "2026-08-02T00:00:00Z",
+          primaryCategory: "cs.AI",
+          categories: ["cs.AI"],
+        }],
+      ]));
+    const source = {
+      canonicalRoot: connection.selectedRoot,
+      rootIdentity: connection.rootIdentity,
+      inventory: vi.fn(async () => ({ entries: [...entries], truncated: false })),
+      readBinary: vi.fn(async () => new TextEncoder().encode("readable pdf").buffer),
+    };
+    let manifest = {
+      schemaVersion: 1 as const,
+      revision: 0,
+      scopeFingerprint,
+      identificationFingerprint,
+      modelId: "",
+      dimension: 0,
+      updatedAt: "2026-09-01T00:00:00.000Z",
+      papers: {},
+    };
+    const kbStore = {
+      loadManifest: vi.fn(async () => structuredClone(manifest)),
+      replaceManifest: vi.fn(async (next: typeof manifest) => {
+        manifest = { ...structuredClone(next), revision: manifest.revision + 1 };
+        return structuredClone(manifest);
+      }),
+      loadPaper: vi.fn(async () => null),
+      savePaper: vi.fn(async () => undefined),
+      removePaper: vi.fn(async () => undefined),
+      removeAll: vi.fn(async () => undefined),
+      paths: {
+        directory: "legacy",
+        manifest: { directory: "legacy", documentPath: "legacy/manifest.json", backupPath: "legacy/manifest.json.backup" },
+        papersDirectory: "legacy/papers",
+      },
+    };
+    const embeddingModel = {
+      modelId: "fixture-model",
+      dimension: 2,
+      prefixPolicy: "none" as const,
+      embed: vi.fn(async (texts: string[]) => texts.map(() => new Float32Array([0.5, 0.5]))),
+    };
+    const plugin = Object.create(ArxivDailyPlugin.prototype) as ArxivDailyPlugin;
+    const internals = plugin as unknown as Record<string, any>;
+    Object.assign(plugin, {
+      settings,
+      logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), setSensitiveValues: vi.fn() },
+      host: { storage, http: {}, markupParser: {} },
+      progress: {
+        setTask: vi.fn(), setComplete: vi.fn(), setError: vi.fn(), setIdle: vi.fn(), setDisabled: vi.fn(),
+      },
+      operations: new OperationRegistry(),
+      libraryIndexStatus: new LibraryIndexStatusStore(),
+      libraryConnection: connection,
+      librarySource: source,
+      libraryIndexedPapers: [],
+      libraryConnectionRevision: 0,
+      libraryOutputRevision: 0,
+      librarySelectionRevision: 0,
+      libraryMutationQueue: Promise.resolve(),
+      buildArxivFetcher: vi.fn(() => ({ fetchMetadataByIds })),
+    });
+    internals.buildFullTextKnowledgeBaseStore = vi.fn(() => kbStore);
+    internals.buildEmbeddingModel = vi.fn(() => embeddingModel);
+    internals.expectedEmbeddingModelIdentity = vi.fn(() => ({
+      modelId: embeddingModel.modelId,
+      dimension: embeddingModel.dimension,
+    }));
+    internals.buildFullTextExtractor = vi.fn(() => ({
+      provenance: { id: "fixture-extractor", version: "1" },
+      extractPdfText: async () => ({
+        pages: ["Recovered Paper\nAbstract\n" + "Readable scientific paper content. ".repeat(30)],
+      }),
+    }));
+
+    // Run 1: arXiv fails -> file is recorded as metadata-fetch-failed.
+    await plugin.indexPersonalLibraryFullText();
+    expect(fetchMetadataByIds).toHaveBeenCalledTimes(1);
+    expect(plugin.getLastFullTextIndexLibraryContext()).toMatchObject({
+      readyPapers: 0,
+      metadataFetchFailures: 1,
+    });
+
+    // Run 2: folder entries are completely unchanged, yet the metadata-fetch-failed
+    // entry triggers a pre-index rescan and recovers arXiv metadata.
+    await plugin.indexPersonalLibraryFullText();
+    expect(fetchMetadataByIds).toHaveBeenCalledTimes(2);
+    expect(plugin.getLastFullTextIndexLibraryContext()).toMatchObject({
+      scannedBeforeIndexing: true,
+      readyPapers: 1,
+      metadataFetchFailures: 0,
+    });
+    expect(Object.keys(plugin.getPersonalLibraryProfileSnapshot().catalog!.papers)).toEqual([
+      "arxiv:2601.00001",
+    ]);
   });
 });

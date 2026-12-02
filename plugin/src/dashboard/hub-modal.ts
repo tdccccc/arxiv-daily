@@ -19,6 +19,7 @@ export class HubModal extends ArxivDailyModal {
   private panels = new Map<HubModalTab, HubPanel>();
   private logLevels: Set<string> = new Set(DEFAULT_LOG_LEVELS);
   private levelRow: HTMLDivElement | null = null;
+  private bodyEl: HTMLDivElement | null = null;
   private clearButton: HTMLButtonElement | null = null;
 
   constructor(app: App, private plugin: ArxivDailyPlugin) {
@@ -33,17 +34,21 @@ export class HubModal extends ArxivDailyModal {
 
     const tabs = contentEl.createDiv({ cls: "arxiv-daily-hub-modal__tabs" });
     tabs.setAttribute("role", "tablist");
+
+    // Pin the log-level filter bar above the scrollable body so it stays
+    // visible regardless of how many log lines are rendered.
+    const levelRow = contentEl.createDiv({ cls: "arxiv-daily-hub-modal__level-filter" });
+    this.levelRow = levelRow;
+    this.renderLevelChips(levelRow);
+    levelRow.addClass("arxiv-daily-hub-modal__level-filter--hidden");
+
     const body = contentEl.createDiv({ cls: "arxiv-daily-hub-modal__body" });
+    this.bodyEl = body;
 
     this.createPanel(tabs, body, "logs", "Logs");
     this.createPanel(tabs, body, "history", "Run History");
     this.createPanel(tabs, body, "state", "Run State");
     this.createPanel(tabs, body, "diagnostics", "Diagnostics");
-
-    const levelRow = body.createDiv({ cls: "arxiv-daily-hub-modal__level-filter" });
-    this.levelRow = levelRow;
-    this.renderLevelChips(levelRow);
-    levelRow.addClass("arxiv-daily-hub-modal__level-filter--hidden");
 
     this.activateTab("logs");
     this.refreshActiveTab();
@@ -89,6 +94,9 @@ export class HubModal extends ArxivDailyModal {
 
   onClose() {
     this.panels.clear();
+    this.levelRow = null;
+    this.bodyEl = null;
+    this.clearButton = null;
     this.contentEl.empty();
   }
 
@@ -135,6 +143,7 @@ export class HubModal extends ArxivDailyModal {
     }
     this.setLevelRowVisibility();
     this.updateClearButton();
+    if (this.bodyEl) this.bodyEl.scrollTop = 0;
   }
 
   private updateClearButton(): void {
@@ -261,7 +270,11 @@ export class HubModal extends ArxivDailyModal {
     if (!panel) return;
     panel.text = text;
     panel.content.setText(text);
-    panel.content.scrollTop = panel.content.scrollHeight;
+    // `.arxiv-daily-hub-modal__body` is the scrolling container (not `<pre>`),
+    // and every hub panel displays newest/top content first.
+    if (tab === this.activeTab && this.bodyEl) {
+      this.bodyEl.scrollTop = 0;
+    }
   }
 
   private async copyActiveTab(): Promise<void> {

@@ -33,20 +33,30 @@ export interface SimilarPapersModalOptions extends SimilarPapersModalCallbacks {
    */
   library?: {
     query: string;
-    load: () => Promise<readonly LibrarySimilarMatch[]>;
+    load: (options?: { signal?: AbortSignal }) => Promise<readonly LibrarySimilarMatch[]>;
   };
 }
 
 export class SimilarPapersModal extends ArxivDailyModal {
+  private libraryAbortController: AbortController | null = null;
+
   constructor(app: App, private readonly options: SimilarPapersModalOptions) {
     super(app);
   }
 
   onOpen(): void {
-    renderSimilarPapersModal(this.contentEl, this.options);
+    this.libraryAbortController?.abort("reopened");
+    this.libraryAbortController = new AbortController();
+    renderSimilarPapersModal(
+      this.contentEl,
+      this.options,
+      this.libraryAbortController.signal,
+    );
   }
 
   onClose(): void {
+    this.libraryAbortController?.abort("modal closed");
+    this.libraryAbortController = null;
     this.contentEl.empty();
   }
 }
@@ -54,6 +64,7 @@ export class SimilarPapersModal extends ArxivDailyModal {
 export function renderSimilarPapersModal(
   contentEl: HTMLElement,
   options: SimilarPapersModalOptions,
+  signal?: AbortSignal,
 ): void {
   contentEl.empty();
   contentEl.addClass("arxiv-daily-similar-modal");
@@ -103,7 +114,7 @@ export function renderSimilarPapersModal(
     dailyPanel.toggleAttribute("hidden", isLibrary);
     if (isLibrary && !libraryLoaded) {
       libraryLoaded = true;
-      void loadLibraryPanel(libraryPanel, library, options);
+      void loadLibraryPanel(libraryPanel, library, options, signal);
     }
   };
   libraryButton.addEventListener("click", () => select("library"));
@@ -117,14 +128,17 @@ async function loadLibraryPanel(
   panel: HTMLElement,
   library: NonNullable<SimilarPapersModalOptions["library"]>,
   options: SimilarPapersModalOptions,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) return;
   panel.empty();
   panel.createEl("p", {
     cls: "arxiv-daily-similar-modal__status",
     text: "Searching your library…",
   });
   try {
-    const matches = await library.load();
+    const matches = await library.load(signal ? { signal } : undefined);
+    if (signal?.aborted) return;
     panel.empty();
     if (matches.length === 0) {
       panel.createEl("p", {
@@ -147,6 +161,7 @@ async function loadLibraryPanel(
       },
     });
   } catch (error) {
+    if (signal?.aborted) return;
     panel.empty();
     panel.createEl("p", {
       cls: "arxiv-daily-similar-modal__error",

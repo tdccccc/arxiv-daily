@@ -76,6 +76,7 @@ import {
   confirmLibraryAuthorization,
   confirmLibraryRevocation,
 } from "../library/modal";
+import { isImeComposingEvent } from "../date-picker-modal";
 import { renderSensitiveInput } from "./sensitive-input";
 import type { ModelInputSuggest } from "./model-suggest";
 
@@ -758,14 +759,18 @@ export class ArxivDailySettingTab extends PluginSettingTab {
   }
 
   /**
-   * Obsidian calls this when the tab is closed, on both render paths. The
-   * subscription and its timer are the only things this tab leaves running.
+   * Obsidian calls this when the tab is closed, on both render paths. Also
+   * invoked from plugin `onunload()` so subscriptions, timers, type-ahead
+   * popovers, and detached draft-save closures are always released.
    */
   override hide(): void {
     this.clearLibraryStatusFlush();
     this.libraryStatusUnsubscribe?.();
     this.libraryStatusUnsubscribe = undefined;
     this.libraryRowElements = undefined;
+    this.modelInputSuggest?.close();
+    this.modelInputSuggest = undefined;
+    this.draftSaveHandles.clear();
     // The draft row is UI-only: leaving settings without picking discards it.
     this.pendingCategoryDraft = false;
     super.hide();
@@ -1253,6 +1258,7 @@ export class ArxivDailySettingTab extends PluginSettingTab {
       if (!isValidTimezone(draft)) {
         input.setCustomValidity("Invalid timezone");
         input.addClass("is-invalid");
+        input.reportValidity?.();
         return Promise.resolve();
       }
       input.setCustomValidity("");
@@ -1300,6 +1306,7 @@ export class ArxivDailySettingTab extends PluginSettingTab {
     input.addEventListener("change", () => this.runAction("save timezone", commit));
     input.addEventListener("blur", () => this.runAction("save timezone", commit));
     input.addEventListener("keydown", (event) => {
+      if (isImeComposingEvent(event)) return;
       if (event.key !== "Enter") return;
       event.preventDefault();
       this.runAction("save timezone", commit);
@@ -1350,6 +1357,7 @@ export class ArxivDailySettingTab extends PluginSettingTab {
     input.addEventListener("blur", () =>
       this.runAction("save tick interval", commit));
     input.addEventListener("keydown", (event) => {
+      if (isImeComposingEvent(event)) return;
       if (event.key !== "Enter") return;
       event.preventDefault();
       this.runAction("save tick interval", commit);
@@ -1386,7 +1394,10 @@ export class ArxivDailySettingTab extends PluginSettingTab {
     );
     input.setCustomValidity(validation.ok ? "" : (validation.reason ?? "Invalid path."));
     input.toggleClass("is-invalid", !validation.ok);
-    if (!validation.ok || !validation.value) return;
+    if (!validation.ok || !validation.value) {
+      input.reportValidity?.();
+      return;
+    }
 
     const settingKey = `output.${key}`;
     if (validation.value === this.plugin.settings.output[key]) return;
@@ -1794,7 +1805,10 @@ export class ArxivDailySettingTab extends PluginSettingTab {
       .addText((t) => {
         t.setValue(s.output.dailyDir);
         t.inputEl.addEventListener("input", () => {
-          const validation = validateOutputDirectoryDraft(t.inputEl.value);
+          const validation = validateOutputDirectoryDraft(
+            t.inputEl.value,
+            this.plugin.settings.output.papersDir,
+          );
           t.inputEl.setCustomValidity(validation.ok ? "" : (validation.reason ?? "Invalid path."));
           t.inputEl.toggleClass("is-invalid", !validation.ok);
         });
@@ -1810,7 +1824,10 @@ export class ArxivDailySettingTab extends PluginSettingTab {
       .addText((t) => {
         t.setValue(s.output.papersDir);
         t.inputEl.addEventListener("input", () => {
-          const validation = validateOutputDirectoryDraft(t.inputEl.value);
+          const validation = validateOutputDirectoryDraft(
+            t.inputEl.value,
+            this.plugin.settings.output.dailyDir,
+          );
           t.inputEl.setCustomValidity(validation.ok ? "" : (validation.reason ?? "Invalid path."));
           t.inputEl.toggleClass("is-invalid", !validation.ok);
         });
@@ -2419,6 +2436,16 @@ export class ArxivDailySettingTab extends PluginSettingTab {
         text: `Latest completed report: ${status.latestCompletedReportDate ?? "Unknown"}`,
       });
       this.renderConfigurationDetails(guide, status.schedulerReasons);
+      if (!status.scheduleEnabled && status.readyToRun) {
+        const enable = guide.createEl("button", {
+          cls: "arxiv-daily-setup__link",
+          text: "Turn on daily reports",
+          attr: { type: "button" },
+        });
+        enable.onclick = () => {
+          this.runAction("turn on daily reports", () => this.enableDailyReports());
+        };
+      }
       this.renderDashboardAction(guide);
       return guide;
     }
@@ -3137,6 +3164,7 @@ export class ArxivDailySettingTab extends PluginSettingTab {
           // Enter cannot insert one, so it confirms instead — the field
           // collapses back and gives up focus. Adding a direction stays the
           // Add button's job.
+          if (isImeComposingEvent(event)) return;
           if (event.key !== "Enter") return;
           event.preventDefault();
           dirInput.blur();

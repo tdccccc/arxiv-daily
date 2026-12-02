@@ -574,7 +574,10 @@ export function renderDailyPaperLimitRow(
   input.addEventListener("change", () => {
     const revision = tab.beginControlChange(input);
     const next = validate();
-    if (next === null) return;
+    if (next === null) {
+      input.reportValidity?.();
+      return;
+    }
     tab.runAction("save daily paper limit", async () => {
       try {
         await tab.changeSettingValue("output.maxDailyPapers", next);

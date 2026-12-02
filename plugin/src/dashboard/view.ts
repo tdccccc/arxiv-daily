@@ -251,16 +251,27 @@ export function formatDeleteDetailSummaryMessage(
   return `${base} Affected paper${entries.length === 1 ? "" : "s"}: ${list}.`;
 }
 
+export function defaultSortDirection(
+  key: DashboardSortKey,
+): DashboardSortDirection {
+  return key === "published" || key === "relevance" ? "desc" : "asc";
+}
+
 export async function refreshOpenDashboardViews(
   plugin: ArxivDailyPlugin,
+  options?: { afterDailyRun?: boolean },
 ): Promise<void> {
   const leaves = plugin.app.workspace.getLeavesOfType(ARXIV_DAILY_DASHBOARD_VIEW);
   await Promise.all(
     leaves.map(async (leaf) => {
       const view = leaf.view as unknown as {
-        refreshFromVault?: () => Promise<void>;
+        refreshFromVault?: (options?: { afterDailyRun?: boolean }) => Promise<void>;
       };
-      await view.refreshFromVault?.();
+      if (options) {
+        await view.refreshFromVault?.(options);
+      } else {
+        await view.refreshFromVault?.();
+      }
     }),
   );
 }
@@ -305,6 +316,10 @@ class ArxivDailyDashboardView extends ItemView {
   private statsEl: HTMLElement | null = null;
   private resultsEl: HTMLElement | null = null;
   private libraryResultsEl: HTMLElement | null = null;
+  private recentDatesNoticeHostEl: HTMLElement | null = null;
+  private calendarPanelEl: HTMLElement | null = null;
+  private searchInputEl: HTMLInputElement | null = null;
+  private pendingSearchDraft: string | null = null;
   private librarySearchToken = 0;
   private librarySearchCache: { key: string; state: LibrarySearchState } | null = null;
   private librarySearchPending: {
@@ -319,8 +334,16 @@ class ArxivDailyDashboardView extends ItemView {
   private indexReady = false;
   private searchDebounceTimer: number | null = null;
   private lastSyncedHistoryPaths: Set<string> | null = null;
+  private reloadInFlight: Promise<void> | null = null;
+  private reloadQueued = false;
+  private reloadQueuedForceFullSync = false;
+  private reloadQueuedFromDailyRun = false;
+  private reloadActiveFromDailyRun = false;
+  private lastDailyRunSyncSignature: string | null = null;
+  private reloadSeq = 0;
   private calendarRefreshSeq = 0;
   private isOpen = false;
+  private hasBeenOpened = false;
   private statusLineEl: HTMLElement | null = null;
   private unsubscribeOperations: (() => void) | null = null;
 
@@ -345,23 +368,53 @@ class ArxivDailyDashboardView extends ItemView {
 
   async onOpen(): Promise<void> {
     this.isOpen = true;
+    this.hasBeenOpened = true;
     this.watchOperations();
     await this.reloadIndex();
   }
 
   async onClose(): Promise<void> {
     this.isOpen = false;
+    this.reloadSeq += 1;
+    this.reloadQueued = false;
+    this.reloadQueuedForceFullSync = false;
+    this.reloadQueuedFromDailyRun = false;
+    this.calendarRefreshSeq += 1;
     this.unsubscribeOperations?.();
     this.unsubscribeOperations = null;
     this.clearSearchDebounce();
+    this.pendingSearchDraft = null;
+    this.searchInputEl = null;
+    this.batchEl = null;
+    this.statsEl = null;
+    this.resultsEl = null;
+    this.libraryResultsEl = null;
+    this.recentDatesNoticeHostEl = null;
+    this.calendarPanelEl = null;
+    this.statusLineEl = null;
     this.librarySearchToken += 1;
     this.cancelLibrarySearch();
     this.contentEl.empty();
   }
 
-  async refreshFromVault(): Promise<void> {
-    this.lastSyncedHistoryPaths = null;
-    await this.reloadIndex();
+  async refreshFromVault(options?: {
+    afterDailyRun?: boolean;
+    fromDailyRun?: boolean;
+  }): Promise<void> {
+    if (options?.afterDailyRun) {
+      const signature = this.runStateSignature();
+      if (
+        this.lastDailyRunSyncSignature !== null &&
+        this.lastDailyRunSyncSignature === signature
+      ) {
+        if (this.reloadInFlight) await this.reloadInFlight;
+        return;
+      }
+    }
+    await this.reloadIndex({
+      forceFullSync: true,
+      fromDailyRun: options?.fromDailyRun,
+    });
   }
 
   /**
@@ -378,12 +431,18 @@ class ArxivDailyDashboardView extends ItemView {
     this.unsubscribeOperations = this.plugin.operations.subscribe((active) => {
       if (!this.isOpen) return;
       const running = active.some((operation) => operation.kind === "daily-run");
-      if (running && runStateBefore === null) runStateBefore = this.runStateSignature();
+      if (running && runStateBefore === null) {
+        runStateBefore = this.runStateSignature();
+        this.lastDailyRunSyncSignature = null;
+      }
       if (!running && runStateBefore !== null) {
         const changed = runStateBefore !== this.runStateSignature();
         runStateBefore = null;
         if (changed) {
-          this.runDetached(this.refreshFromVault(), "refresh after the daily run");
+          this.runDetached(
+            this.refreshFromVault({ fromDailyRun: true }),
+            "refresh after the daily run",
+          );
           return;
         }
       }
@@ -395,9 +454,68 @@ class ArxivDailyDashboardView extends ItemView {
     return JSON.stringify(this.plugin.stateStore.snapshot());
   }
 
-  private async reloadIndex(): Promise<void> {
+  private async reloadIndex(options?: {
+    forceFullSync?: boolean;
+    fromDailyRun?: boolean;
+  }): Promise<void> {
+    const forceFullSync = options?.forceFullSync === true;
+    const fromDailyRun = options?.fromDailyRun === true;
+    if (this.reloadInFlight) {
+      // A manual run finishes by triggering watchOperations (full vault sync)
+      // right before the caller awaits reloadIndex(); join that in-flight pass
+      // instead of kicking off a duplicate scan.
+      if (!forceFullSync && this.reloadActiveFromDailyRun) {
+        return this.reloadInFlight;
+      }
+      this.reloadQueued = true;
+      if (forceFullSync) this.reloadQueuedForceFullSync = true;
+      if (fromDailyRun) {
+        this.reloadQueuedFromDailyRun = true;
+        this.lastDailyRunSyncSignature = this.runStateSignature();
+      } else {
+        this.lastDailyRunSyncSignature = null;
+      }
+      return this.reloadInFlight;
+    }
+
+    let nextForceFullSync = forceFullSync;
+    let nextFromDailyRun = fromDailyRun;
+    const run = (async () => {
+      try {
+        for (;;) {
+          const currentForceFullSync = nextForceFullSync;
+          const currentFromDailyRun = nextFromDailyRun;
+          this.reloadQueued = false;
+          this.reloadQueuedForceFullSync = false;
+          this.reloadQueuedFromDailyRun = false;
+          this.reloadActiveFromDailyRun = currentFromDailyRun;
+          if (currentForceFullSync) {
+            this.lastSyncedHistoryPaths = null;
+          }
+          if (currentFromDailyRun) {
+            this.lastDailyRunSyncSignature = this.runStateSignature();
+          } else {
+            this.lastDailyRunSyncSignature = null;
+          }
+          const seq = ++this.reloadSeq;
+          await this.performReloadIndex(seq);
+          if (!this.reloadQueued) break;
+          if (this.hasBeenOpened && !this.isOpen) break;
+          nextForceFullSync = this.reloadQueuedForceFullSync;
+          nextFromDailyRun = this.reloadQueuedFromDailyRun;
+        }
+      } finally {
+        this.reloadInFlight = null;
+        this.reloadActiveFromDailyRun = false;
+      }
+    })();
+    this.reloadInFlight = run;
+    return run;
+  }
+
+  private async performReloadIndex(seq: number): Promise<void> {
     this.indexReady = false;
-    this.renderLoading();
+    if (this.isOpen) this.renderLoading();
     try {
       this.runDetached(
         this.refreshRecentDatesForForeground(),
@@ -445,7 +563,13 @@ class ArxivDailyDashboardView extends ItemView {
           markdownFiles,
           logger: this.plugin.logger,
         });
+        if (seq !== this.reloadSeq || (this.hasBeenOpened && !this.isOpen)) {
+          return;
+        }
         this.lastSyncedHistoryPaths = historyPaths;
+      }
+      if (seq !== this.reloadSeq || (this.hasBeenOpened && !this.isOpen)) {
+        return;
       }
       this.entries = Object.values(index.papers);
       this.pruneSelectedIds(new Set(this.entries.map((entry) => entry.arxivId)));
@@ -461,8 +585,14 @@ class ArxivDailyDashboardView extends ItemView {
       await this.refreshCalendarDailyReports(
         this.calendarMonth ?? this.todayDate().slice(0, 7),
       );
+      if (seq !== this.reloadSeq || (this.hasBeenOpened && !this.isOpen)) {
+        return;
+      }
       this.error = null;
     } catch (e) {
+      if (seq !== this.reloadSeq || (this.hasBeenOpened && !this.isOpen)) {
+        return;
+      }
       this.entries = [];
       this.selectedIds.clear();
       this.searchIndex = null;
@@ -472,9 +602,11 @@ class ArxivDailyDashboardView extends ItemView {
       this.detailSummaryPaths = new Map();
       this.error = (e as Error).message;
     }
+    if (seq !== this.reloadSeq) return;
     // The index is now the source for this frame; a foreground recent-dates
     // refresh may repaint over it from here on.
     this.indexReady = true;
+    if (!this.isOpen) return;
     this.render();
   }
 
@@ -535,7 +667,26 @@ class ArxivDailyDashboardView extends ItemView {
     // A repaint before the initial scan finishes would replace Loading with
     // an empty-state frame; reloadIndex's own render will include this data.
     if (!this.isOpen || !this.indexReady || this.recentDatesRenderKey() === before) return;
+    // Patch only the notice and calendar so background recent-dates updates
+    // never destroy the Search input, drop debounced keystrokes, steal focus,
+    // or close active dropdowns/date pickers.
+    if (this.patchRecentDatesUI()) return;
     this.render();
+  }
+
+  private patchRecentDatesUI(): boolean {
+    if (
+      !this.recentDatesNoticeHostEl ||
+      !this.calendarPanelEl ||
+      !this.contentEl.contains(this.recentDatesNoticeHostEl) ||
+      !this.contentEl.contains(this.calendarPanelEl)
+    ) {
+      return false;
+    }
+    this.renderRecentDatesNotice(this.recentDatesNoticeHostEl);
+    this.calendarPanelEl.empty();
+    this.renderDailyCalendar(this.calendarPanelEl);
+    return true;
   }
 
   private loadDetailSummaries(entries: DashboardRow["entry"][]): void {
@@ -599,8 +750,13 @@ class ArxivDailyDashboardView extends ItemView {
     this.calendarMonth = month;
     void this.buildCalendarDailyReports(month)
       .then((reports) => {
-        if (token !== this.calendarRefreshSeq || this.calendarMonth !== month) return;
+        if (!this.isOpen || token !== this.calendarRefreshSeq || this.calendarMonth !== month) return;
         this.calendarDailyReports = reports;
+        if (this.calendarPanelEl && this.contentEl.contains(this.calendarPanelEl)) {
+          this.calendarPanelEl.empty();
+          this.renderDailyCalendar(this.calendarPanelEl);
+          return;
+        }
         this.render();
       })
       .catch((e) => {
@@ -611,6 +767,13 @@ class ArxivDailyDashboardView extends ItemView {
 
   private renderLoading(): void {
     const { contentEl } = this;
+    this.recentDatesNoticeHostEl = null;
+    this.calendarPanelEl = null;
+    this.searchInputEl = null;
+    this.batchEl = null;
+    this.statsEl = null;
+    this.resultsEl = null;
+    this.libraryResultsEl = null;
     contentEl.empty();
     contentEl.addClass("arxiv-daily-dashboard");
     this.renderHeader(contentEl);
@@ -622,11 +785,30 @@ class ArxivDailyDashboardView extends ItemView {
 
   private render(): void {
     const { contentEl } = this;
+    const ownerDoc = contentEl.ownerDocument;
+    const prevSearch = this.searchInputEl;
+    const restoreSearchFocus = Boolean(
+      prevSearch && ownerDoc?.activeElement === prevSearch,
+    );
+    const prevSelectionStart = restoreSearchFocus ? prevSearch?.selectionStart ?? null : null;
+    const prevSelectionEnd = restoreSearchFocus ? prevSearch?.selectionEnd ?? null : null;
+    const hadPendingSearchDebounce = this.searchDebounceTimer !== null;
+    if (prevSearch && contentEl.contains(prevSearch) && hadPendingSearchDebounce) {
+      this.pendingSearchDraft = prevSearch.value;
+    }
+
     contentEl.empty();
     contentEl.addClass("arxiv-daily-dashboard");
     this.renderHeader(contentEl);
 
     if (this.error) {
+      this.recentDatesNoticeHostEl = null;
+      this.calendarPanelEl = null;
+      this.searchInputEl = null;
+      this.batchEl = null;
+      this.statsEl = null;
+      this.resultsEl = null;
+      this.libraryResultsEl = null;
       this.renderErrorToolbar(contentEl);
       contentEl.createDiv({
         cls: "arxiv-daily-dashboard__state arxiv-daily-dashboard__state--error",
@@ -641,7 +823,8 @@ class ArxivDailyDashboardView extends ItemView {
       topics: this.plugin.settings.arxiv.topics,
     });
     this.renderToolbar(contentEl, result);
-    this.renderRecentDatesNotice(contentEl);
+    this.recentDatesNoticeHostEl = contentEl.createDiv();
+    this.renderRecentDatesNotice(this.recentDatesNoticeHostEl);
 
     const overview = contentEl.createDiv({
       cls: "arxiv-daily-dashboard__overview",
@@ -652,7 +835,13 @@ class ArxivDailyDashboardView extends ItemView {
     const calendarPanel = overview.createDiv({
       cls: "arxiv-daily-dashboard__overview-calendar",
     });
-    this.renderFilters(filterPanel);
+    this.calendarPanelEl = calendarPanel;
+    this.renderFilters(filterPanel, {
+      resumePendingDebounce: hadPendingSearchDebounce,
+      restoreFocus: restoreSearchFocus
+        ? { start: prevSelectionStart, end: prevSelectionEnd }
+        : undefined,
+    });
     this.statsEl = filterPanel.createDiv();
     this.renderDailyCalendar(calendarPanel);
 
@@ -665,9 +854,11 @@ class ArxivDailyDashboardView extends ItemView {
     this.refreshLibrarySearch();
   }
 
-  private renderRecentDatesNotice(contentEl: HTMLElement): void {
+  private renderRecentDatesNotice(hostEl: HTMLElement): void {
+    hostEl.empty();
+    hostEl.hidden = !this.recentDatesNotice;
     if (!this.recentDatesNotice) return;
-    contentEl.createDiv({
+    hostEl.createDiv({
       cls: "arxiv-daily-dashboard__notice",
       text: this.recentDatesNotice,
     });
@@ -832,6 +1023,7 @@ class ArxivDailyDashboardView extends ItemView {
   }
 
   private resetFilters(): void {
+    this.pendingSearchDraft = null;
     this.clearSearchDebounce();
     this.selectedIds.clear();
     this.query = {
@@ -1431,7 +1623,13 @@ class ArxivDailyDashboardView extends ItemView {
     }
   }
 
-  private renderFilters(contentEl: HTMLElement): void {
+  private renderFilters(
+    contentEl: HTMLElement,
+    options?: {
+      resumePendingDebounce?: boolean;
+      restoreFocus?: { start: number | null; end: number | null };
+    },
+  ): void {
     this.clearSearchDebounce();
     const filters = contentEl.createDiv({
       cls: "arxiv-daily-dashboard__filters",
@@ -1451,6 +1649,7 @@ class ArxivDailyDashboardView extends ItemView {
         placeholder: "ID, title, author, topic, summary",
       },
     });
+    this.searchInputEl = search;
     const clearButton = searchBox.createEl("button", {
       // clickable-icon is Obsidian's icon-button chrome (no border, no
       // background); the custom class only positions the button inside the
@@ -1459,8 +1658,21 @@ class ArxivDailyDashboardView extends ItemView {
       attr: { type: "button", "aria-label": "Clear search" },
     });
     setIcon(clearButton, "x");
-    search.value = this.query.search ?? "";
+    search.value = this.pendingSearchDraft ?? this.query.search ?? "";
+    const scheduleSearchCommit = (): void => {
+      this.clearSearchDebounce();
+      this.searchDebounceTimer = window.setTimeout(() => {
+        this.searchDebounceTimer = null;
+        this.pendingSearchDraft = null;
+        this.selectedIds.clear();
+        this.query = { ...this.query, search: search.value.trim() || undefined };
+        this.currentPage = 0;
+        this.renderCurrentResults();
+        this.refreshLibrarySearch();
+      }, DASHBOARD_SEARCH_DEBOUNCE_MS);
+    };
     bindSearchClearButton(search, clearButton, () => {
+      this.pendingSearchDraft = null;
       this.clearSearchDebounce();
       this.searchDebounceTimer = null;
       this.selectedIds.clear();
@@ -1470,16 +1682,23 @@ class ArxivDailyDashboardView extends ItemView {
       this.refreshLibrarySearch();
     });
     search.addEventListener("input", () => {
-      this.clearSearchDebounce();
-      this.searchDebounceTimer = window.setTimeout(() => {
-        this.searchDebounceTimer = null;
-        this.selectedIds.clear();
-        this.query = { ...this.query, search: search.value.trim() || undefined };
-        this.currentPage = 0;
-        this.renderCurrentResults();
-        this.refreshLibrarySearch();
-      }, DASHBOARD_SEARCH_DEBOUNCE_MS);
+      this.pendingSearchDraft = search.value;
+      scheduleSearchCommit();
     });
+    if (options?.resumePendingDebounce) {
+      scheduleSearchCommit();
+    }
+    if (options?.restoreFocus) {
+      search.focus();
+      const { start, end } = options.restoreFocus;
+      if (start !== null && end !== null) {
+        try {
+          search.setSelectionRange(start, end);
+        } catch {
+          // Some environments reject setSelectionRange on search inputs.
+        }
+      }
+    }
 
     const topic = this.createSelect(
       this.createFilterField(
@@ -1827,8 +2046,8 @@ class ArxivDailyDashboardView extends ItemView {
       cls: "arxiv-daily-dashboard__batch-sort-label",
       text: "Sort",
     });
-    const currentKey = this.query.sort?.key ?? ((this.query.search?.trim() ? "relevance" : DEFAULT_SORT_KEY));
-    const currentDir = this.query.sort?.direction ?? (currentKey === "relevance" ? "desc" : "asc");
+    const currentKey = this.query.sort?.key ?? (this.query.search?.trim() ? "relevance" : DEFAULT_SORT_KEY);
+    const currentDir = this.query.sort?.direction ?? defaultSortDirection(currentKey);
 
     const keySelect = this.createSelect(
       field,
@@ -1843,7 +2062,7 @@ class ArxivDailyDashboardView extends ItemView {
       if (newKey === currentKey) return;
       this.query = {
         ...this.query,
-        sort: { key: newKey, direction: currentDir },
+        sort: { key: newKey, direction: defaultSortDirection(newKey) },
       };
       this.currentPage = 0;
       this.renderCurrentResults();
@@ -2410,6 +2629,10 @@ class ArxivDailyDashboardView extends ItemView {
     await this.refreshCalendarDailyReports(
       this.calendarMonth ?? this.todayDate().slice(0, 7),
     );
+    this.notice(
+      `arXiv Daily: ${entry.arxivId} ${starred ? "starred" : "unstarred"}`,
+    );
+    if (!this.isOpen) return;
     this.render();
     const nextButton = this.contentEl.querySelector<HTMLButtonElement>(
       `.arxiv-daily-dashboard__star[data-arxiv-id="${entry.arxivId}"]`,
@@ -2421,9 +2644,6 @@ class ArxivDailyDashboardView extends ItemView {
         .querySelector<HTMLButtonElement>(".arxiv-daily-dashboard__tab.is-active")
         ?.focus();
     }
-    this.notice(
-      `arXiv Daily: ${entry.arxivId} ${starred ? "starred" : "unstarred"}`,
-    );
   }
 
   private openSimilarPapers(entry: DashboardRow["entry"]): void {
@@ -2479,9 +2699,10 @@ class ArxivDailyDashboardView extends ItemView {
     if (!query.trim()) return undefined;
     return {
       query,
-      load: async () => {
+      load: async (options?: { signal?: AbortSignal }) => {
         const matches = await this.plugin.searchPersonalLibraryFullText(query, {
           lexicalQueryText: entry.title,
+          ...(options?.signal ? { signal: options.signal } : {}),
         });
         return matches.map((match) => ({
           paperKey: match.paperKey,
@@ -2648,9 +2869,23 @@ class ArxivDailyDashboardView extends ItemView {
   }
 
   private async openPdf(entry: DashboardRow["entry"]): Promise<void> {
-    if (entry.pdfPath.trim()) {
-      await this.plugin.app.workspace.openLinkText(entry.pdfPath, "", false);
-      return;
+    const localPath = normalizeVaultPath(entry.pdfPath);
+    if (localPath) {
+      const vault = this.plugin.app.vault;
+      const abstractFile = vault.getAbstractFileByPath?.(localPath);
+      const exists =
+        abstractFile instanceof TFile ||
+        (abstractFile == null && Boolean(await vault.adapter?.exists?.(localPath)));
+      if (exists) {
+        await this.plugin.app.workspace.openLinkText(localPath, "", false);
+        return;
+      }
+      this.plugin.logger.warn(
+        `dashboard: local PDF missing at ${localPath}; falling back to online arXiv PDF for ${entry.arxivId}`,
+      );
+      this.notice(
+        `arXiv Daily: local PDF not found at ${localPath}; opening online arXiv PDF`,
+      );
     }
     await openArxivResource(entry.arxivId, "pdf", this.plugin);
   }
@@ -2851,6 +3086,7 @@ class ArxivDailyDashboardView extends ItemView {
       this.calendarMonth ?? this.todayDate().slice(0, 7),
     );
     this.notice(`arXiv Daily: updated ${changed} papers`);
+    if (!this.isOpen) return;
     this.render();
   }
 

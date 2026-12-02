@@ -1,6 +1,9 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { PaperIndexEntry, PaperSearchResult } from "@arxiv-daily/core";
-import { renderSimilarPapersModal } from "../src/dashboard/similar-papers-modal";
+import {
+  SimilarPapersModal,
+  renderSimilarPapersModal,
+} from "../src/dashboard/similar-papers-modal";
 
 beforeAll(() => {
   type CreateOptions = { cls?: string; text?: string; attr?: Record<string, string> };
@@ -293,5 +296,41 @@ describe("Similar Papers modal", () => {
     await Promise.resolve();
 
     expect(content.textContent).toContain("No similar papers found in your library.");
+  });
+
+  it("passes an AbortSignal to library search and aborts it on modal close without updating closed DOM", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    let rejectSearch!: (error: Error) => void;
+    const load = vi.fn((options?: { signal?: AbortSignal }) => {
+      capturedSignal = options?.signal;
+      return new Promise<never>((_resolve, reject) => {
+        rejectSearch = reject;
+      });
+    });
+
+    const modal = new SimilarPapersModal({} as never, {
+      source: paper("2607.00001"),
+      results: [],
+      library: { query: "Title", load },
+      openDetail: vi.fn(),
+      openDaily: vi.fn(),
+      openArxiv: vi.fn(),
+      openPdf: vi.fn(),
+    });
+    modal.onOpen();
+
+    expect(load).toHaveBeenCalledOnce();
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    modal.onClose();
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(modal.contentEl.childElementCount).toBe(0);
+
+    // Late rejection after close must not write error content back into closed modal.
+    rejectSearch(new Error("aborted"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(modal.contentEl.childElementCount).toBe(0);
   });
 });

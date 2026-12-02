@@ -90,7 +90,7 @@ export function registerCommands(plugin: ArxivDailyPlugin): void {
     });
     if (!result) return;
     notice(`arXiv Daily ${date}: ${describeResult(result)}`);
-    await refreshOpenDashboardViews(plugin);
+    await refreshOpenDashboardViews(plugin, { afterDailyRun: true });
   }
 
   async function runAllPending() {
@@ -105,7 +105,7 @@ export function registerCommands(plugin: ArxivDailyPlugin): void {
       .map((r) => `${r.date}: ${describeResult(r.result)}`)
       .join("\n");
     notice(`arXiv Daily (lookback):\n${summary}`, 10_000);
-    await refreshOpenDashboardViews(plugin);
+    await refreshOpenDashboardViews(plugin, { afterDailyRun: true });
   }
 
   async function retryFailedInLookback() {
@@ -117,7 +117,7 @@ export function registerCommands(plugin: ArxivDailyPlugin): void {
       return;
     }
     notice(`arXiv Daily retry:\n${describeRunResults(results)}`, 10_000);
-    await refreshOpenDashboardViews(plugin);
+    await refreshOpenDashboardViews(plugin, { afterDailyRun: true });
   }
 
   function openDatePicker() {
@@ -134,7 +134,7 @@ export function registerCommands(plugin: ArxivDailyPlugin): void {
             });
             if (!result) return;
             notice(`arXiv Daily ${date}: ${describeResult(result)}`);
-            await refreshOpenDashboardViews(plugin);
+            await refreshOpenDashboardViews(plugin, { afterDailyRun: true });
           })(),
           `run for ${date}`,
         );
@@ -158,7 +158,7 @@ export function registerCommands(plugin: ArxivDailyPlugin): void {
             });
             if (!result) return;
             notice(`arXiv Daily ${date}: ${describeResult(result)}`);
-            await refreshOpenDashboardViews(plugin);
+            await refreshOpenDashboardViews(plugin, { afterDailyRun: true });
           })(),
           `force run for ${date}`,
         );
@@ -172,12 +172,18 @@ export function registerCommands(plugin: ArxivDailyPlugin): void {
     );
   }
 
+  function activeRunStateClearBlockerCount(): number {
+    const activeOps = plugin.operations.snapshot().length;
+    const activeScheduledRuns = plugin.scheduler?.activeRuns?.().length ?? 0;
+    return Math.max(activeOps, activeScheduledRuns);
+  }
+
   async function clearRunState() {
     // Clearing mid-run would erase the status of the run that is writing it.
-    const active = plugin.operations.snapshot();
-    if (active.length > 0) {
+    const activeBefore = activeRunStateClearBlockerCount();
+    if (activeBefore > 0) {
       notice(
-        `arXiv Daily: ${active.length} active task${active.length === 1 ? "" : "s"} must finish or be cancelled before clearing run state`,
+        `arXiv Daily: ${activeBefore} active task${activeBefore === 1 ? "" : "s"} must finish or be cancelled before clearing run state`,
         10_000,
       );
       return;
@@ -192,6 +198,16 @@ export function registerCommands(plugin: ArxivDailyPlugin): void {
       ],
     );
     if (choice !== "clear") return;
+    // Re-check after confirmation resolves in case a scheduled tick or manual
+    // run started while the modal was open.
+    const activeAfter = activeRunStateClearBlockerCount();
+    if (activeAfter > 0) {
+      notice(
+        `arXiv Daily: ${activeAfter} active task${activeAfter === 1 ? "" : "s"} must finish or be cancelled before clearing run state`,
+        10_000,
+      );
+      return;
+    }
     await plugin.stateStore.clearAll();
     plugin.progress.setIdle(undefined);
     await refreshOpenDashboardViews(plugin);
@@ -610,26 +626,30 @@ export function registerCommands(plugin: ArxivDailyPlugin): void {
 
   plugin.addCommand({
     id: "diagnose-fulltext-runtime",
-    name: "Diagnose full-text runtime (pdf.js + embeddings)",
+    name: "Diagnose library search runtime (pdf.js + embeddings)",
     callback: () =>
       runDetached(
         (async () => {
-          notice("arXiv Daily: diagnosing full-text runtime…");
+          notice("arXiv Daily: diagnosing library search runtime…");
           try {
             const report = await plugin.diagnoseFullTextRuntime();
             const text = formatFullTextRuntimeDiagnostics(report);
-            plugin.logger.info(`full-text runtime diagnostics:\n${text}`);
+            plugin.logger.info(`library search runtime diagnostics:\n${text}`);
             notice(
-              `arXiv Daily: full-text runtime — ${summarizeFullTextRuntimeDiagnostics(report)}`,
+              `arXiv Daily: library search runtime — ${summarizeFullTextRuntimeDiagnostics(report)}`,
               15_000,
             );
             new FullTextRuntimeDiagnosticsModal(plugin.app, text).open();
           } catch (error) {
-            plugin.logger.error("commands: full-text runtime diagnostics failed", error);
-            notice(`arXiv Daily: full-text runtime diagnostics failed: ${errorMessage(error)}`, 10_000);
+            if (isCancellationError(error)) {
+              notice("arXiv Daily: library search runtime diagnostics cancelled.");
+              return;
+            }
+            plugin.logger.error("commands: library search runtime diagnostics failed", error);
+            notice(`arXiv Daily: library search runtime diagnostics failed: ${errorMessage(error)}`, 10_000);
           }
         })(),
-        "diagnose full-text runtime",
+        "diagnose library search runtime",
       ),
   });
 
@@ -1056,7 +1076,7 @@ class FullTextRuntimeDiagnosticsModal extends ArxivDailyModal {
   }
   onOpen() {
     const { contentEl } = this;
-    contentEl.createEl("h2", { text: "arXiv Daily full-text runtime diagnostics" });
+    contentEl.createEl("h2", { text: "arXiv Daily library search runtime diagnostics" });
     const textarea = contentEl.createEl("textarea", {
       cls: "arxiv-daily-diagnostics-textarea",
     });

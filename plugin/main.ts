@@ -28,7 +28,7 @@ import {
 } from "./src/services/email-delivery";
 import { settingsAndStateFromPersistedData } from "./src/settings/load";
 import { sanitizeDetailSelection, validateSchedulerConfig } from "@arxiv-daily/core";
-import { Logger, throwIfCancelled, RunCancelledError } from "@arxiv-daily/core";
+import { Logger, throwIfCancelled, RunCancelledError, isCancellationError } from "@arxiv-daily/core";
 import { createStorageStateStore, type StateStore } from "@arxiv-daily/core";
 import { RunHistoryStore } from "@arxiv-daily/core";
 import { DAILY_RUN_LOCK_KEY, RunLock } from "@arxiv-daily/core";
@@ -623,6 +623,7 @@ export default class ArxivDailyPlugin extends Plugin {
 
   onunload() {
     this.unloading = true;
+    this.settingsTab?.hide();
     this.scheduler?.stop();
     this.operations.close("plugin unloaded");
     this.operations.cancelAll("plugin unloaded");
@@ -891,10 +892,19 @@ export default class ArxivDailyPlugin extends Plugin {
    */
   proposalProgressReporter(
     caller?: (progress: DirectionProposalProgress) => void,
+    operationId?: string,
   ): (progress: DirectionProposalProgress) => void {
     return (progress) => {
       if (!caller) {
-        this.progress?.setTask("Generating personal library directions", describeProposalProgress(progress));
+        const active = this.operations?.snapshot() ?? [];
+        const ownsBar = operationId
+          ? active.length === 1 && active[0]?.id === operationId
+          : active.length === 0 || (
+            active.length === 1 && active[0]?.kind === "personal-library-direction-generation"
+          );
+        if (ownsBar) {
+          this.progress?.setTask("Generating personal library directions", describeProposalProgress(progress));
+        }
       }
       caller?.(progress);
     };
@@ -1302,6 +1312,11 @@ export default class ArxivDailyPlugin extends Plugin {
       "Personal library direction generation",
       scopeFingerprint,
     );
+    const ownsStatusBar = (): boolean => {
+      if (onProgress) return false;
+      const active = this.operations.snapshot();
+      return active.length === 1 && active[0]?.id === operation.id;
+    };
     const cancelFromCaller = () => this.operations.cancel(operation.id, "review closed");
     callerSignal?.addEventListener("abort", cancelFromCaller, { once: true });
     if (callerSignal?.aborted) cancelFromCaller();
@@ -1313,7 +1328,7 @@ export default class ArxivDailyPlugin extends Plugin {
       });
       const knowledgeBase = this.buildFullTextKnowledgeBaseStore(connection);
       const llm = new LlmClient(llmSettings, this.logger, this.host.http);
-      const reportProgress = this.proposalProgressReporter(onProgress);
+      const reportProgress = this.proposalProgressReporter(onProgress, operation.id);
       let scope: PersonalLibraryDirectionScope = options?.scope ?? "full";
       let fellBackToFull = false;
       let proposal: PersonalLibraryDirectionProposal | undefined;
@@ -1332,7 +1347,9 @@ export default class ArxivDailyPlugin extends Plugin {
         } catch (error) {
           if (!(error instanceof PersonalLibraryDirectionProposerError)) throw error;
           if (error.code === "nothing-new") {
-            this.progress?.setComplete("No new library papers to add to the direction suggestions");
+            if (ownsStatusBar()) {
+              this.progress?.setComplete("No new library papers to add to the direction suggestions");
+            }
             return { outcome: "nothing-new" };
           }
           // Nothing to compare the new papers with: the first scan is the
@@ -1382,10 +1399,12 @@ export default class ArxivDailyPlugin extends Plugin {
       // reported progress but never an ending, so a failed or finished run left
       // the bar showing "naming directions (5/9)" until the next task replaced
       // it — scanning and indexing both close theirs the same way.
-      this.progress?.setComplete("Personal library directions generated");
+      if (ownsStatusBar()) {
+        this.progress?.setComplete("Personal library directions generated");
+      }
       return { outcome: "generated", proposal: result, scope, fellBackToFull };
     } catch (error) {
-      if (!operation.signal.aborted) {
+      if (!operation.signal.aborted && ownsStatusBar()) {
         this.progress?.setError("Personal library direction generation failed");
       }
       if (this.isReviewPersistenceConflict(error)) await this.reloadPersonalLibraryProfileDocuments();
@@ -1871,9 +1890,25 @@ export default class ArxivDailyPlugin extends Plugin {
           const checked = await this.verifiedLibrarySource(connection, revision, operation);
           listing = await checked.inventory({ signal: operation.signal });
           operation.signal.throwIfAborted();
-          scannedBeforeIndexing = detectPersonalLibraryFolderChange({
-            catalog, inventory: listing, eligibleExtensions: connection.eligibleExtensions,
-          }).changed;
+          const listedFilePaths = new Set(
+            listing.entries
+              .filter((entry) => entry.type === "file")
+              .map((entry) => entry.path),
+          );
+          const hasRetryableCatalogFiles = Object.values(catalog.files).some(
+            (record) =>
+              listedFilePaths.has(record.path)
+              && (
+                (record.status === "failed" && record.reason === "metadata-fetch-failed")
+                || (record.status === "unresolved" && record.contentIdentificationVersion === undefined)
+              ),
+          );
+          scannedBeforeIndexing =
+            detectPersonalLibraryFolderChange({
+              catalog,
+              inventory: listing,
+              eligibleExtensions: connection.eligibleExtensions,
+            }).changed || hasRetryableCatalogFiles;
         } catch (error) {
           // The check is an optimization of freshness, not a precondition:
           // when the folder cannot be listed, index the stored catalog as
@@ -2358,42 +2393,65 @@ export default class ArxivDailyPlugin extends Plugin {
    * result.
    */
   async diagnoseFullTextRuntime(): Promise<FullTextRuntimeDiagnostics> {
-    const updateProgress = this.operations.snapshot().length === 0;
-    const library: LibraryDiagnostics = { connected: false };
-    const connection = this.libraryConnection;
-    if (connection) {
-      const { scopeFingerprint, identificationFingerprint } = this.libraryFingerprints(connection);
-      library.connected = true;
-      library.scopeFingerprint = scopeFingerprint;
-      try {
-        const catalog = await this.buildPersonalLibraryCatalogStore().load(
-          scopeFingerprint,
-          identificationFingerprint,
-        );
-        library.paperCount = Object.keys(catalog.papers).length;
-      } catch (error) {
-        this.logger.warn("diagnostics: personal library catalog load failed", error);
+    if (this.operations.find("personal-library-fulltext-index", "runtime-diagnostics")) {
+      throw new Error("Library search runtime diagnostics are already active");
+    }
+    const operation = this.operations.begin(
+      "personal-library-fulltext-index",
+      "Library search runtime diagnostics",
+      "runtime-diagnostics",
+    );
+    const ownsProgress = (): boolean => {
+      if (operation.signal.aborted) return false;
+      const active = this.operations.snapshot();
+      return active.length === 1 && active[0]?.id === operation.id;
+    };
+    try {
+      throwIfCancelled(operation.signal);
+      const library: LibraryDiagnostics = { connected: false };
+      const connection = this.libraryConnection;
+      if (connection) {
+        const { scopeFingerprint, identificationFingerprint } = this.libraryFingerprints(connection);
+        library.connected = true;
+        library.scopeFingerprint = scopeFingerprint;
+        try {
+          const catalog = await this.buildPersonalLibraryCatalogStore().load(
+            scopeFingerprint,
+            identificationFingerprint,
+          );
+          library.paperCount = Object.keys(catalog.papers).length;
+        } catch (error) {
+          this.logger.warn("diagnostics: personal library catalog load failed", error);
+        }
       }
+      throwIfCancelled(operation.signal);
+      if (ownsProgress()) this.progress?.setTask("Diagnosing library search runtime", "Checking pdf.js");
+      const pdfJs = await this.diagnosePdfJs(connection, operation.signal);
+      throwIfCancelled(operation.signal);
+      if (ownsProgress()) {
+        this.progress?.setTask("Diagnosing library search runtime", "Loading embedding model");
+      }
+      const embedding = await this.diagnoseEmbedding(operation.signal);
+      throwIfCancelled(operation.signal);
+      if (ownsProgress()) this.progress?.setComplete("Library search runtime diagnostics complete");
+      return { library, pdfJs, embedding };
+    } finally {
+      operation.finish();
     }
-    if (updateProgress) this.progress?.setTask("Diagnosing full-text runtime", "Checking pdf.js");
-    const pdfJs = await this.diagnosePdfJs(connection);
-    if (updateProgress) {
-      this.progress?.setTask("Diagnosing full-text runtime", "Loading embedding model");
-    }
-    const embedding = await this.diagnoseEmbedding();
-    if (updateProgress) this.progress?.setComplete("Full-text runtime diagnostics complete");
-    return { library, pdfJs, embedding };
   }
 
   private async diagnosePdfJs(
     connection: PersistedLibraryConnection | undefined,
+    signal?: AbortSignal,
   ): Promise<PdfJsDiagnostics> {
     let loadPdfJsResolved = false;
     let loaderReturnedLib = false;
     let windowPdfJsLibPresent = false;
     let windowPdfJsLibVersion: string | undefined;
     try {
+      throwIfCancelled(signal);
       const returned: unknown = await loadPdfJs();
+      throwIfCancelled(signal);
       loadPdfJsResolved = true;
       loaderReturnedLib =
         returned != null && (typeof returned === "object" || typeof returned === "function");
@@ -2401,6 +2459,7 @@ export default class ArxivDailyPlugin extends Plugin {
       windowPdfJsLibPresent = win.pdfjsLib != null;
       windowPdfJsLibVersion = win.pdfjsLib?.version;
     } catch (error) {
+      if (signal?.aborted || isCancellationError(error)) throw error;
       return {
         status: "fail",
         loadPdfJsResolved,
@@ -2410,7 +2469,7 @@ export default class ArxivDailyPlugin extends Plugin {
       };
     }
     const smoke = connection
-      ? await this.smokeExtractFirstLibraryPdf(connection)
+      ? await this.smokeExtractFirstLibraryPdf(connection, signal)
       : {
           status: "skipped" as const,
           error: "no library connection — smoke extraction skipped",
@@ -2434,13 +2493,16 @@ export default class ArxivDailyPlugin extends Plugin {
 
   private async smokeExtractFirstLibraryPdf(
     connection: PersistedLibraryConnection,
+    signal?: AbortSignal,
   ): Promise<PdfJsSmokeDiagnostics> {
     const { scopeFingerprint, identificationFingerprint } = this.libraryFingerprints(connection);
     try {
+      throwIfCancelled(signal);
       const catalog = await this.buildPersonalLibraryCatalogStore().load(
         scopeFingerprint,
         identificationFingerprint,
       );
+      throwIfCancelled(signal);
       const entry = Object.values(catalog.papers).find((paper) => paper.filePaths.length > 0);
       const filePath = entry?.filePaths[0];
       if (!entry || !filePath) {
@@ -2450,7 +2512,9 @@ export default class ArxivDailyPlugin extends Plugin {
         };
       }
       const source = this.librarySource ?? await this.openLibrarySource(connection.selectedRoot);
-      const bytes = await source.readBinary(filePath);
+      throwIfCancelled(signal);
+      const bytes = await source.readBinary(filePath, signal ? { signal } : undefined);
+      throwIfCancelled(signal);
       // Deliberately the default path: the extractor reads `window.pdfjsLib`,
       // exactly what `index-personal-library-fulltext` runs.
       const extractor = new ObsidianPdfTextExtractor();
@@ -2467,15 +2531,17 @@ export default class ArxivDailyPlugin extends Plugin {
       }
       return { status: "pass", paperKey: entry.paperKey, pages: result.pages.length, chars };
     } catch (error) {
+      if (signal?.aborted || isCancellationError(error)) throw error;
       return { status: "fail", error: describeDiagnosticsError(error) };
     }
   }
 
-  private async diagnoseEmbedding(): Promise<EmbeddingDiagnostics> {
+  private async diagnoseEmbedding(signal?: AbortSignal): Promise<EmbeddingDiagnostics> {
+    throwIfCancelled(signal);
     const mode = this.settings.embedding.mode;
     const authorization = this.getLibraryConnectionStatus().kind;
     if (mode === "remote") {
-      return await this.diagnoseRemoteEmbedding(authorization);
+      return await this.diagnoseRemoteEmbedding(authorization, signal);
     }
     // Local mode: probe the shared model. Once any search or index run has
     // loaded it this is an in-memory call; otherwise it downloads like the
@@ -2483,7 +2549,8 @@ export default class ArxivDailyPlugin extends Plugin {
     const embedding = this.buildEmbeddingModel();
     try {
       const started = Date.now();
-      await embedding.embed(["diagnostic probe"]);
+      await embedding.embed(["diagnostic probe"], signal ? { signal } : undefined);
+      throwIfCancelled(signal);
       const loadMs = Date.now() - started;
       const facts = await inspectTransformersEnv();
       return {
@@ -2497,6 +2564,7 @@ export default class ArxivDailyPlugin extends Plugin {
         loadMs,
       };
     } catch (error) {
+      if (signal?.aborted || isCancellationError(error)) throw error;
       const facts = await inspectTransformersEnv().catch(() => null);
       return {
         status: "fail",
@@ -2520,7 +2588,9 @@ export default class ArxivDailyPlugin extends Plugin {
    */
   private async diagnoseRemoteEmbedding(
     authorization: LibraryConnectionStatus["kind"],
+    signal?: AbortSignal,
   ): Promise<EmbeddingDiagnostics> {
+    throwIfCancelled(signal);
     const { model, dimension } = this.settings.embedding;
     const modelId = !model.trim() || !Number.isInteger(dimension) || dimension <= 0
       ? "remote (incomplete configuration)"
@@ -2549,7 +2619,8 @@ export default class ArxivDailyPlugin extends Plugin {
     const embedding = this.buildEmbeddingModel();
     try {
       const started = Date.now();
-      await embedding.embed(["diagnostic probe"]);
+      await embedding.embed(["diagnostic probe"], signal ? { signal } : undefined);
+      throwIfCancelled(signal);
       return {
         status: "pass",
         mode: "remote",
@@ -2559,6 +2630,7 @@ export default class ArxivDailyPlugin extends Plugin {
         loadMs: Date.now() - started,
       };
     } catch (error) {
+      if (signal?.aborted || isCancellationError(error)) throw error;
       return {
         status: "fail",
         mode: "remote",

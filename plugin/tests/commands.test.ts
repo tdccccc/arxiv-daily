@@ -626,6 +626,38 @@ describe("registerCommands", () => {
     expect(Modal.opened).toHaveLength(0);
   });
 
+  it("re-checks operations and scheduler.activeRuns after confirmation before clearing run state", async () => {
+    for (const blocker of ["operations", "scheduler"] as const) {
+      Modal.opened = [];
+      Notice.calls = [];
+      const plugin = makePlugin();
+      registerCommands(plugin as any);
+      const command = vi.mocked(plugin.addCommand).mock.calls
+        .map(([value]) => value)
+        .find((value) => value.id === "clear-run-state");
+
+      command?.callback?.();
+      expect(Modal.opened).toHaveLength(1);
+
+      // A run starts while the confirmation modal is open.
+      if (blocker === "operations") {
+        plugin.operations.snapshot.mockReturnValue([
+          { id: "operation-2", kind: "daily-run" },
+        ] as never);
+      } else {
+        plugin.scheduler.activeRuns.mockReturnValue(["2026-10-21"]);
+      }
+
+      const modal = Modal.opened.at(-1)!;
+      const clear = [...modal.contentEl.querySelectorAll("button")]
+        .find((button) => button.textContent === "Clear state")!;
+      clear.click();
+
+      await vi.waitFor(() => expect(Notice.calls.at(-1)?.message).toMatch(/active task/i));
+      expect(plugin.stateStore.clearAll).not.toHaveBeenCalled();
+    }
+  });
+
   it("refreshes open dashboards after a mark command updates papers.json", async () => {
     const plugin = makePlugin();
     const refreshFromVault = vi.fn(async () => undefined);
@@ -997,7 +1029,7 @@ describe("registerCommands", () => {
     });
   });
 
-  it("registers the full-text runtime diagnostics command and renders its report", async () => {
+  it("registers the library search runtime diagnostics command and renders its report", async () => {
     Notice.calls = [];
     Modal.opened.length = 0;
     const plugin = makePlugin();
@@ -1008,16 +1040,18 @@ describe("registerCommands", () => {
       .map(([value]) => value)
       .find((value) => value.id === "diagnose-fulltext-runtime");
 
-    expect(command?.name).toBe("Diagnose full-text runtime (pdf.js + embeddings)");
+    expect(command?.name).toBe("Diagnose library search runtime (pdf.js + embeddings)");
     command?.callback?.();
     for (let i = 0; i < 4; i++) await Promise.resolve();
 
     expect(plugin.diagnoseFullTextRuntime).toHaveBeenCalledOnce();
+    expect(Notice.calls[0]?.message).toBe("arXiv Daily: diagnosing library search runtime…");
+    expect(Notice.calls.at(-1)?.message).toContain("library search runtime —");
     expect(Notice.calls.at(-1)?.message).toContain("pdf.js PASS");
     expect(Notice.calls.at(-1)?.message).toContain("embeddings PASS");
     expect(Notice.calls.at(-1)?.message).toContain("smoke 15 pages / 12345 chars");
     const modal = Modal.opened.at(-1);
-    expect(modal?.contentEl.textContent).toContain("full-text runtime diagnostics");
+    expect(modal?.contentEl.textContent).toContain("library search runtime diagnostics");
     const textarea = modal?.contentEl.querySelector("textarea");
     expect(textarea?.value).toContain("window.pdfjsLib: present (version 4.2.189)");
     expect(textarea?.value).toContain("smoke extraction: pass");
@@ -1070,8 +1104,8 @@ describe("registerCommands", () => {
 
     expect(plugin.indexPersonalLibraryFullText).toHaveBeenCalledOnce();
     expect(plugin.getLastFullTextIndexLibraryContext).toHaveBeenCalled();
-    expect(Notice.calls.at(-1)?.message).toBe(
-      "arXiv Daily: no PDFs found in the personal library folder. Add PDFs to the folder, then use Scan library before building the index again.",
+    expect(Notice.calls.at(-1)?.message).toMatch(
+      /^arXiv Daily: no PDFs found in the personal library folder\. Add PDFs to the folder, then use Scan (?:library|personal library folder \(rebuild catalog\)) before building the index again\.$/,
     );
   });
 
@@ -1121,11 +1155,31 @@ describe("registerCommands", () => {
     for (let i = 0; i < 4; i++) await Promise.resolve();
 
     expect(plugin.logger.error).toHaveBeenCalledWith(
-      "commands: full-text runtime diagnostics failed",
+      "commands: library search runtime diagnostics failed",
       failure,
     );
     expect(Notice.calls.at(-1)?.message).toBe(
-      "arXiv Daily: full-text runtime diagnostics failed: probe crashed",
+      "arXiv Daily: library search runtime diagnostics failed: probe crashed",
+    );
+  });
+
+  it("reports a cancelled runtime diagnostics probe without logging an error", async () => {
+    Notice.calls = [];
+    const plugin = makePlugin();
+    plugin.diagnoseFullTextRuntime.mockRejectedValue(
+      new DOMException("cancelled", "AbortError"),
+    );
+    registerCommands(plugin as any);
+    const command = vi.mocked(plugin.addCommand).mock.calls
+      .map(([value]) => value)
+      .find((value) => value.id === "diagnose-fulltext-runtime");
+
+    command?.callback?.();
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+
+    expect(plugin.logger.error).not.toHaveBeenCalled();
+    expect(Notice.calls.at(-1)?.message).toBe(
+      "arXiv Daily: library search runtime diagnostics cancelled.",
     );
   });
 

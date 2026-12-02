@@ -33,6 +33,7 @@
 
 .arxiv-daily-hub-modal__tabs {
   display: flex;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 10px;
@@ -73,6 +74,7 @@
 
 .arxiv-daily-hub-modal__footer {
   display: flex;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   gap: 8px;
   justify-content: flex-end;
@@ -154,6 +156,20 @@
   margin-bottom: 0.4em;
   opacity: 0.65;
   font-size: 0.82em;
+}
+
+.arxiv-daily-settings input.is-invalid,
+.arxiv-daily-settings textarea.is-invalid,
+.arxiv-daily-settings select.is-invalid {
+  border-color: var(--text-error);
+  box-shadow: 0 0 0 1px var(--text-error);
+}
+
+.arxiv-daily-settings input.is-invalid:focus,
+.arxiv-daily-settings textarea.is-invalid:focus,
+.arxiv-daily-settings select.is-invalid:focus {
+  border-color: var(--text-error);
+  box-shadow: 0 0 0 2px var(--background-modifier-error-hover, var(--text-error));
 }
 
 /* Email/library sections: full-width tips aligned with setting names (not
@@ -1804,6 +1820,7 @@ span.arxiv-daily-dashboard__calendar-day.is-today {
 
 .arxiv-daily-hub-modal__level-filter {
   display: flex;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 8px;
