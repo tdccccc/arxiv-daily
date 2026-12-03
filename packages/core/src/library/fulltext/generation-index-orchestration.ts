@@ -171,19 +171,23 @@ async function synchronizeFullTextGenerationIndexOnce(
       signal: input.signal,
       onProgress: input.onProgress,
     });
-    const opened = await input.generationStore.stageAndPromote({
-      descriptor: built.descriptor,
-      objects: built.objects(),
-      writerToken: input.writerToken,
-      expectedCurrent,
-      sourceCurrentRevision,
-    });
-    const result = {
-      ...resultFromDescriptor("rebuilt", opened.descriptor),
-      diagnostics: { ...built.diagnostics },
-    };
-    await opened.close();
-    return result;
+    try {
+      const opened = await input.generationStore.stageAndPromote({
+        descriptor: built.descriptor,
+        objects: built.objects(),
+        writerToken: input.writerToken,
+        expectedCurrent,
+        sourceCurrentRevision,
+      });
+      const result = {
+        ...resultFromDescriptor("rebuilt", opened.descriptor),
+        diagnostics: { ...built.diagnostics },
+      };
+      await opened.close();
+      return result;
+    } finally {
+      await built.dispose().catch(() => undefined);
+    }
   } finally {
     await current?.close();
   }

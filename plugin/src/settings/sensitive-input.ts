@@ -1,4 +1,5 @@
 import { setIcon, type Setting } from "obsidian";
+import { isImeComposingEvent } from "../date-picker-modal";
 import type { ArxivDailySettingTab } from "./tab";
 
 /**
@@ -88,6 +89,7 @@ export function renderSensitiveInput(
   input.addEventListener("input", () => tab.beginControlChange(input));
   input.addEventListener("blur", () => tab.runAction(`save ${options.ariaLabel}`, save));
   input.addEventListener("keydown", (event) => {
+    if (isImeComposingEvent(event)) return;
     if (event.key !== "Enter") return;
     event.preventDefault();
     tab.runAction(`save ${options.ariaLabel}`, save);

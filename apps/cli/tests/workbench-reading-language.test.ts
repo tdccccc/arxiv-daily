@@ -32,7 +32,7 @@ it("translates paper controls while preserving user titles, topics, authors and 
   expect(root.querySelector(".reading-kind")?.textContent).toBe("Paper overview");
   expect(root.querySelector(".document-title")?.textContent).toBe("核心问题");
   expect(root.querySelector(".document-authors")?.textContent).toBe("原文");
-  expect(root.querySelector(".overview-content h2")?.textContent).toBe("Core problem");
+  expect(root.querySelector(".overview-content h2")?.textContent).toBe("Research problem");
   expect(root.querySelector(".overview-content p")?.textContent).toBe("主要结果");
   expect(root.querySelector('[data-mark="status"]')?.getAttribute("aria-label")).toBe("Reading status · 核心问题");
   expect(root.querySelector('[data-mark="status"]')?.textContent).toContain("Ignored");
@@ -51,6 +51,9 @@ it("translates known day messages without altering raw provider diagnostics", ()
   const diagnostic = "provider: 模型 unavailable <retry>";
   root.innerHTML = dayHeading({ ...day, state: "failed", message: diagnostic });
   expect(root.querySelector("p")?.textContent).toBe(diagnostic);
+  root.innerHTML = dayHeading({ ...day, state: "failed", message: "生成已停止，修正设置后可以手动重试。" });
+  expect(root.querySelector("p")?.textContent).toBe("Generation stopped. Fix your settings, then retry manually.");
+  expect(root.querySelector("p")?.textContent).not.toMatch(/[\u4e00-\u9fff]/);
 });
 
 it("offers the newest announced day in the day heading of a day awaiting its announcement", () => {

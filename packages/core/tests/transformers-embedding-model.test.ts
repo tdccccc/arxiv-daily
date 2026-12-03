@@ -121,6 +121,41 @@ describe("shared local embedding factory", () => {
     expect(dispose).toHaveBeenCalledOnce();
   });
 
+  it("keeps activeEmbeds held after abort until the underlying extractor promise settles before disposing", async () => {
+    let releaseBatch!: () => void;
+    const batchGate = new Promise<void>((resolve) => { releaseBatch = resolve; });
+    const dispose = vi.fn(async () => undefined);
+    const extractor = vi.fn<TransformersFeatureExtractor>(async input => {
+      if (typeof input !== "string") await batchGate;
+      return {
+        dims: [typeof input === "string" ? 1 : input.length, 384],
+        data: new Float32Array(384),
+      };
+    });
+    extractor.dispose = dispose;
+    const model = createTransformersEmbeddingModelFromLoader({
+      loadPipeline: async () => extractor,
+    });
+    const controller = new AbortController();
+
+    const pending = model.embed(["query: aborted mid inference"], { signal: controller.signal });
+    await vi.waitFor(() => expect(extractor).toHaveBeenCalledTimes(2));
+
+    // Abort rejects the caller immediately, while extractor() is still running.
+    controller.abort("cancelled mid-batch");
+    await expect(pending).rejects.toMatchObject({ name: "AbortError", message: "cancelled mid-batch" });
+
+    // dispose() must wait for the in-flight extractor() promise to settle.
+    const disposal = model.dispose!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(dispose).not.toHaveBeenCalled();
+
+    releaseBatch();
+    await disposal;
+    expect(dispose).toHaveBeenCalledOnce();
+  });
+
   it("rejects incompatible batch output even after a successful dimension probe", async () => {
     const extractor = vi.fn<TransformersFeatureExtractor>()
       .mockResolvedValueOnce({ dims: [1, 384], data: new Float32Array(384) })

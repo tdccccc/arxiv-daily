@@ -75,7 +75,9 @@ export async function startWorkbench(options: WorkbenchOptions) {
   let run: WorkbenchRun | null = null;
   let controller: AbortController | null = null;
   let running: Promise<void> | null = null;
+  let scheduledCheck: { controller: AbortController; promise: Promise<void> } | null = null;
   const lifetime = new AbortController();
+  const hasActiveTask = () => saving || run?.status === "running" || scheduledCheck !== null;
   // Which day is announced only guides the user: it never keeps a run from starting or finishing.
   const announcedDay = async (onOrBefore: string, signal: AbortSignal): Promise<string | null> => {
     try { return await options.latestAnnouncedDay?.(onOrBefore, signal) ?? null; } catch { return null; }
@@ -87,8 +89,8 @@ export async function startWorkbench(options: WorkbenchOptions) {
     res.end(diagnosticJson(value, secrets));
   };
 
-  const autoSchedule = new WorkbenchSchedule(() => saving || run?.status === "running" || !options.run, () => {
-    beginRun("Automatic daily report check", null, (io, signal) => options.run!(["run", "--scheduled"], io, signal));
+  const autoSchedule = new WorkbenchSchedule(() => hasActiveTask() || !options.run, () => {
+    beginScheduledCheck();
   });
   function activate(next: CliRuntimeConfig) {
     libraryPreview = null;
@@ -101,7 +103,7 @@ export async function startWorkbench(options: WorkbenchOptions) {
   }
   function beginRun(label: string, date: string | null, execute: (io: CliIo, signal: AbortSignal) => Promise<number>) {
     if (lifetime.signal.aborted) throw new WorkbenchError(503, "工作台正在关闭，请重新打开后再试。");
-    if (saving || run?.status === "running") throw new WorkbenchError(409, "已有操作正在运行，请等待完成。");
+    if (hasActiveTask()) throw new WorkbenchError(409, "已有操作正在运行，请等待完成。");
     controller = new AbortController();
     const signal = controller.signal;
     const current: WorkbenchRun = { id: randomBytes(12).toString("hex"), label: label, date: date, status: "running", output: "", exitCode: null, startedAt: now().toISOString(), finishedAt: null };
@@ -124,6 +126,79 @@ export async function startWorkbench(options: WorkbenchOptions) {
       current.status = signal.aborted ? "cancelled" : "failed";
     }).finally(() => { current.finishedAt = now().toISOString(); });
     return current;
+  }
+  /**
+   * Keep periodic scheduler ticks invisible unless they actually complete work
+   * or fail, so silent no-op checks never pop up an empty tray or wipe out an
+   * earlier manual or failed run.
+   */
+  function beginScheduledCheck() {
+    if (lifetime.signal.aborted || hasActiveTask() || !options.run) return;
+    const checkController = new AbortController();
+    const signal = checkController.signal;
+    const candidate: WorkbenchRun = {
+      id: randomBytes(12).toString("hex"),
+      label: "Automatic daily report check",
+      date: null,
+      status: "running",
+      output: "",
+      exitCode: null,
+      startedAt: now().toISOString(),
+      finishedAt: null,
+    };
+    let promoted = false;
+    let sawFailure = false;
+    let lastEvent: CliRunEvent | undefined;
+    const promote = (event?: CliRunEvent) => {
+      if (event) {
+        candidate.date = event.date;
+        candidate.label = `${event.date} 日报`;
+        candidate.outcome = event.outcome;
+      }
+      if (!promoted) {
+        promoted = true;
+        run = candidate;
+        controller = checkController;
+      }
+    };
+    const write = (chunk: string) => { candidate.output = (candidate.output + redact(String(chunk))).slice(-24000); };
+    const promise = Promise.resolve().then(() => options.run!(["run", "--scheduled"], {
+      stdout: { write },
+      stderr: { write },
+      onRunResult: (event) => {
+        if (event.kind === "failed_transient" || event.kind === "failed_permanent") {
+          sawFailure = true;
+          lastEvent = event;
+          promote(event);
+        } else if (event.kind === "completed") {
+          lastEvent = event;
+          promote(event);
+        }
+      },
+    }, signal)).then(code => {
+      candidate.exitCode = code;
+      if (signal.aborted) {
+        candidate.status = "cancelled";
+      } else if (code !== 0 || sawFailure) {
+        promote(lastEvent);
+        candidate.status = "failed";
+      } else if (promoted) {
+        candidate.status = "completed";
+      }
+    }).catch(error => {
+      write(`\n${error instanceof Error ? error.message : "任务执行失败"}\n`);
+      candidate.exitCode = 1;
+      if (signal.aborted) {
+        candidate.status = "cancelled";
+      } else {
+        promote(lastEvent);
+        candidate.status = "failed";
+      }
+    }).finally(() => {
+      candidate.finishedAt = now().toISOString();
+      if (scheduledCheck?.promise === promise) scheduledCheck = null;
+    });
+    scheduledCheck = { controller: checkController, promise };
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
@@ -149,7 +224,7 @@ export async function startWorkbench(options: WorkbenchOptions) {
     if (method === "GET" && route === "api/settings") return json(res, 200, await readWorkbenchSettings(configPath!));
     if (method === "POST" && route === "api/settings") {
       const body = await readJson(req);
-      if (saving || run?.status === "running") throw new WorkbenchError(409, "请等待当前操作完成后再保存设置。");
+      if (hasActiveTask()) throw new WorkbenchError(409, "请等待当前操作完成后再保存设置。");
       saving = true;
       try {
         const next = await saveWorkbenchSettings(configPath!, body);
@@ -178,7 +253,7 @@ export async function startWorkbench(options: WorkbenchOptions) {
     }
     if (method === "POST" && route === "api/settings/action") {
       const { revision, ...body } = await readJson(req);
-      if (saving || run?.status === "running") throw new WorkbenchError(409, "请等待当前操作完成。");
+      if (hasActiveTask()) throw new WorkbenchError(409, "请等待当前操作完成。");
       if (!["models", "library-connect", "library-revoke", "library-build", "email-test", "email-verify"].includes(String(body.action))) throw new WorkbenchError(400, "未知设置操作。");
       saving = true;
       let current: CliRuntimeConfig;
@@ -221,7 +296,7 @@ export async function startWorkbench(options: WorkbenchOptions) {
     }
     if (route === "api/library/authorize" && method === "POST") {
       const body = await readJson(req);
-      if (saving || run?.status === "running") throw new WorkbenchError(409, "请等待当前操作完成。");
+      if (hasActiveTask()) throw new WorkbenchError(409, "请等待当前操作完成。");
       if (Object.keys(body).some(key => !["configRevision", "fingerprint"].includes(key)) || typeof body.fingerprint !== "string" || body.fingerprint.length > 512) throw new WorkbenchError(400, "请重新查看授权范围。");
       saving = true;
       try {
@@ -241,7 +316,7 @@ export async function startWorkbench(options: WorkbenchOptions) {
     }
     if (["api/library/review", "api/library/propose", "api/library/preview"].includes(route) && method === "POST") {
       const body = await readJson(req);
-      if (saving || run?.status === "running") throw new WorkbenchError(409, "请等待当前操作完成。");
+      if (hasActiveTask()) throw new WorkbenchError(409, "请等待当前操作完成。");
       saving = true;
       try {
         const current = await loadCliConfig({ configPath: configPath! });
@@ -275,7 +350,7 @@ export async function startWorkbench(options: WorkbenchOptions) {
     if (route === "api/library" && method === "GET") return json(res, 200, await new WorkbenchLibrary(config, options.libraryOptions).catalog(url.searchParams));
     if (route === "api/library/search" && method === "POST") {
       const body = await readJson(req);
-      if (saving || run?.status === "running") throw new WorkbenchError(409, "请等待当前操作完成。");
+      if (hasActiveTask()) throw new WorkbenchError(409, "请等待当前操作完成。");
       saving = true;
       controller = new AbortController();
       try { return json(res, 200, await new WorkbenchLibrary(config, options.libraryOptions).search(body, controller.signal)); }
@@ -342,7 +417,7 @@ export async function startWorkbench(options: WorkbenchOptions) {
       const body = await readJson(req);
       const today = formatDate(todayInTz(now(), config.settings.arxiv.timezone));
       let task = parseTask(body, today);
-      if (run?.status === "running") throw new WorkbenchError(409, "已有任务正在运行，请等待完成或先取消。");
+      if (run?.status === "running" || scheduledCheck !== null) throw new WorkbenchError(409, "已有任务正在运行，请等待完成或先取消。");
       if (saving) throw new WorkbenchError(409, "正在保存设置，请稍后重试。");
       if (!options.run) throw new WorkbenchError(503, "当前工作台未提供生成操作。");
       // The first report must work on any day: weekends and the hours before the announcement have no
@@ -389,8 +464,9 @@ export async function startWorkbench(options: WorkbenchOptions) {
       autoSchedule.close();
       lifetime.abort();
       controller?.abort();
+      scheduledCheck?.controller.abort();
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-      await running;
+      await Promise.all([running, scheduledCheck?.promise]);
     },
   };
 }

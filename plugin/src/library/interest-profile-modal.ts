@@ -450,8 +450,22 @@ export class PersonalLibraryInterestProfileModal extends ArxivDailyModal {
       }
       select.addEventListener("click", (event) => event.stopPropagation());
       select.addEventListener("change", () => {
-        if (select.checked) this.selectedTopics.add(topic.id);
-        else this.selectedTopics.delete(topic.id);
+        if (select.checked) {
+          this.selectedTopics.add(topic.id);
+          const unprocessed = topic.directions.filter((direction) => !processed.has(direction.id));
+          const hasSelected = unprocessed.some((direction) => this.selectedProposals.has(direction.id));
+          if (!hasSelected) {
+            const preferred = unprocessed.filter((direction) => !isThinEvidenceDirectionCandidate(direction));
+            for (const direction of preferred.length > 0 ? preferred : unprocessed) {
+              this.selectedProposals.add(direction.id);
+            }
+          }
+        } else {
+          this.selectedTopics.delete(topic.id);
+          for (const direction of topic.directions) {
+            this.selectedProposals.delete(direction.id);
+          }
+        }
         this.render();
       });
       heading.createEl("strong", { text: name });
@@ -740,8 +754,23 @@ export class PersonalLibraryInterestProfileModal extends ArxivDailyModal {
       ? `Select ${direction.text}`
       : `Select ${direction.text} for merge`);
     checkbox.addEventListener("change", () => {
-      if (checkbox.checked) selected.add(direction.id);
-      else selected.delete(direction.id);
+      if (checkbox.checked) {
+        selected.add(direction.id);
+        if (kind === "proposal") {
+          this.selectedTopics.add(topic.id);
+        }
+      } else {
+        selected.delete(direction.id);
+        if (kind === "proposal") {
+          const currentProcessed = processedCandidateIds(this.controller.snapshot());
+          const hasRemaining = topic.directions.some(
+            (candidate) => !currentProcessed.has(candidate.id) && this.selectedProposals.has(candidate.id),
+          );
+          if (!hasRemaining) {
+            this.selectedTopics.delete(topic.id);
+          }
+        }
+      }
       this.render();
     });
     heading.createEl("strong", { text: direction.text });
@@ -1255,10 +1284,12 @@ export class PersonalLibraryInterestProfileModal extends ArxivDailyModal {
     this.preselectedProposal = identity;
     this.selectedTopics.clear();
     const selectable = topics.filter(({ topic }) => !added.has(topic.id));
-    for (const { topic } of selectable.slice(0, 2)) this.selectedTopics.add(topic.id);
+    const preselectedTopics = selectable.slice(0, 2);
+    for (const { topic } of preselectedTopics) this.selectedTopics.add(topic.id);
     this.expandedTopics.clear();
     this.selectedProposals = new Set(
-      candidates
+      preselectedTopics
+        .flatMap(({ topic }) => topic.directions)
         .filter((candidate) => !processed.has(candidate.id) && !isThinEvidenceDirectionCandidate(candidate))
         .map(({ id }) => id),
     );

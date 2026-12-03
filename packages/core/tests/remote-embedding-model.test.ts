@@ -114,6 +114,32 @@ describe("createRemoteEmbeddingModel", () => {
     await expect(model.embed(["a"])).rejects.toThrow("produced dimension 4, expected 8");
   });
 
+  it.each([
+    ["null", [0, null, 2, 3, 4, 5, 6, 7]],
+    ["string", [0, "0.5", 2, 3, 4, 5, 6, 7]],
+    ["object", [0, {}, 2, 3, 4, 5, 6, 7]],
+    ["float32 overflow", [0, 1e39, 2, 3, 4, 5, 6, 7]],
+  ])("rejects %s coordinates in remote embeddings before returning vectors", async (_label, badEmbedding) => {
+    const http = makeHttp(() => ({
+      status: 200,
+      headers: {},
+      bodyText: JSON.stringify({ data: [{ index: 0, embedding: badEmbedding }] }),
+    }));
+    const model = createRemoteEmbeddingModel(modelOptions(http));
+
+    await expect(model.embed(["a"])).rejects.toThrow(/non-finite|overflow/i);
+  });
+
+  it("preserves query parameters such as Azure OpenAI api-version when appending /embeddings", async () => {
+    const http = makeHttp(() => embeddingResponse(["a"], 0));
+    const model = createRemoteEmbeddingModel(modelOptions(http, {
+      baseUrl: "https://my-resource.openai.azure.com/openai/deployments/embed/?api-version=2024-02-01",
+    }));
+    await model.embed(["a"]);
+    expect(vi.mocked(http.request).mock.calls[0]![0].url)
+      .toBe("https://my-resource.openai.azure.com/openai/deployments/embed/embeddings?api-version=2024-02-01");
+  });
+
   it("surfaces HTTP errors with the API key redacted", async () => {
     const http = makeHttp(() => ({
       status: 401,

@@ -159,7 +159,7 @@ export function showPersonalLibraryCatalogSummary(
   modal.contentEl.createEl("p", {
     cls: "mod-hint",
     text: "Unresolved files have no arXiv id; they are indexed and searchable as local "
-      + "documents by the title-and-abstract index (Run index-personal-library-fulltext).",
+      + "documents by the title-and-abstract index (Index personal library titles and abstracts).",
   });
   const actions = modal.contentEl.createDiv({ cls: "arxiv-daily-modal-button-row" });
   actions.createEl("button", { text: "Close" }).onclick = () => modal.close();
@@ -241,10 +241,10 @@ export function confirmEmbeddingMode(app: App): Promise<"local" | "remote"> {
       resolve(mode);
       modal.close();
     };
-    actions.createEl("button", { text: "Local" }).onclick = () => finish("local");
-    const remote = actions.createEl("button", { text: "Remote" });
-    remote.addClass("mod-cta");
-    remote.onclick = () => finish("remote");
+    const local = actions.createEl("button", { text: "Local" });
+    local.addClass("mod-cta");
+    local.onclick = () => finish("local");
+    actions.createEl("button", { text: "Remote" }).onclick = () => finish("remote");
     modal.onClose = () => finish("local");
     modal.open();
   });

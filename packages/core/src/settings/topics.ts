@@ -17,17 +17,32 @@ export const DIRECTION_ID_MAX_LENGTH = 128 as const;
 const DERIVED_TOPIC_TAG_MAX_LENGTH = 100;
 
 /**
+ * Classifier category tag reserved to mean "not relevant to any topic".
+ * A topic tagged `"skip"` collides with the classifier contract and breaks
+ * filtering, so validation rejects it and tag derivation avoids producing it.
+ */
+export const RESERVED_TOPIC_TAG = "skip" as const;
+
+export function isReservedTopicTag(tag: string): boolean {
+  return tag.trim().toLowerCase() === RESERVED_TOPIC_TAG;
+}
+
+/**
  * The tag a topic name maps to: its slug, shortened when the name is a
  * sentence. Every place that derives a tag from a name goes through here, so
  * a tag recognised as "still following its name" is the one a rename produces.
  */
 export function topicTagFromName(name: string): string {
   const slug = slugify(name);
-  if (slug.length <= DERIVED_TOPIC_TAG_MAX_LENGTH) return slug;
-  let tag = slug.slice(0, DERIVED_TOPIC_TAG_MAX_LENGTH);
-  const last = tag.charCodeAt(tag.length - 1);
-  if (last >= 0xd800 && last <= 0xdbff) tag = tag.slice(0, -1);
-  return tag.replace(/-+$/u, "");
+  let tag = slug;
+  if (tag.length > DERIVED_TOPIC_TAG_MAX_LENGTH) {
+    tag = tag.slice(0, DERIVED_TOPIC_TAG_MAX_LENGTH);
+    const last = tag.charCodeAt(tag.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) tag = tag.slice(0, -1);
+    tag = tag.replace(/-+$/u, "");
+  }
+  if (isReservedTopicTag(tag)) return `${tag}-topic`;
+  return tag;
 }
 
 /**

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import {
   buildModelUrlCandidates,
+  LLM_PROBE_TIMEOUT_MS,
   LLM_STREAM_IDLE_TIMEOUT_MS,
   LlmClient,
   StreamIdleTimeoutError,
@@ -75,6 +76,67 @@ describe("Model listing", () => {
       expect.objectContaining({
         url: "http://59.64.32.247:5001/v1/chat/completions",
         method: "POST",
+        timeoutMs: LLM_PROBE_TIMEOUT_MS,
+      }),
+    );
+  });
+
+  it("uses bounded probe timeout in testConnection while preserving thinkingMode parameters", async () => {
+    const request = vi.fn(async () => ({
+      status: 200,
+      headers: {},
+      bodyText: JSON.stringify({ choices: [{ message: { content: "ok" } }] }),
+    }));
+    const client = new LlmClient(
+      {
+        apiKey: "sk-test",
+        provider: "deepseek",
+        baseUrl: "https://api.deepseek.com/v1",
+        model: "deepseek-reasoner",
+        thinkingMode: true,
+        reasoningEffort: "high",
+      },
+      { warn: vi.fn() } as any,
+      { request },
+    );
+
+    await expect(client.testConnection()).resolves.toEqual({ success: true });
+    const sent = request.mock.calls[0]![0] as { timeoutMs?: number; body?: string };
+    expect(sent.timeoutMs).toBe(LLM_PROBE_TIMEOUT_MS);
+    const parsedBody = JSON.parse(String(sent.body));
+    expect(parsedBody).toMatchObject({
+      thinking: { type: "enabled" },
+      reasoning_effort: "high",
+    });
+    expect(parsedBody).not.toHaveProperty("max_tokens");
+    expect(parsedBody).not.toHaveProperty("max_completion_tokens");
+  });
+
+  it("passes an explicit timeoutMs when listing models", async () => {
+    const request = vi.fn(async () => ({
+      status: 200,
+      headers: {},
+      bodyText: JSON.stringify({ data: [{ id: "gpt-test" }] }),
+    }));
+    const client = new LlmClient(
+      {
+        apiKey: "sk-test",
+        provider: "custom",
+        baseUrl: "https://llm.example.com/v1",
+        model: "gpt-test",
+        thinkingMode: false,
+        reasoningEffort: "high",
+      },
+      { warn: vi.fn() } as any,
+      { request },
+    );
+
+    await expect(client.fetchModels()).resolves.toEqual(["gpt-test"]);
+    expect(request).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: "https://llm.example.com/v1/models",
+        method: "GET",
+        timeoutMs: LLM_PROBE_TIMEOUT_MS,
       }),
     );
   });

@@ -24,6 +24,7 @@ import {
   dataExport,
   dataImport,
 } from "../src/data-cmd";
+import { getCliVersion } from "../src/version";
 
 const reportDate = "2026-08-01";
 const compatibility: DailySummaryCheckpointCompatibilityInput = {
@@ -923,5 +924,29 @@ describe("CLI data portability", () => {
       await expect(dataExport(config(vaultRoot), captureIo().io, path.join(linkParent, "link", "backup.zip")))
         .rejects.toThrow(/is inside the exported/);
     });
+  });
+
+  it("creates a missing vault_root on fresh machines during data import while still rejecting dangling root symlinks", async () => {
+    const sourceRoot = await tempDir("fresh-import-source");
+    await fs.mkdir(path.join(sourceRoot, "arxiv-daily/daily"), { recursive: true });
+    await fs.writeFile(path.join(sourceRoot, "arxiv-daily/daily/2026-10-01.md"), "# Fresh restore");
+    const archivePath = path.join(await tempDir("fresh-import-archive"), "backup.zip");
+    await expect(dataExport(config(sourceRoot), captureIo().io, archivePath)).resolves.toBe(0);
+
+    const archive = await JSZip.loadAsync(await fs.readFile(archivePath));
+    const manifest = JSON.parse(await archive.file("arxiv-daily-export.json")!.async("string"));
+    expect(manifest.outputLayout.exporterVersion).toBe(getCliVersion());
+    expect(manifest.outputLayout.exporterVersion).not.toBe("0.3.5");
+
+    const parent = await tempDir("fresh-import-dest");
+    const missingVault = path.join(parent, "nested", "new-vault");
+    await expect(dataImport(config(missingVault), captureIo().io, archivePath, { yes: true })).resolves.toBe(0);
+    await expect(fs.readFile(path.join(missingVault, "arxiv-daily/daily/2026-10-01.md"), "utf8"))
+      .resolves.toBe("# Fresh restore");
+
+    const danglingVault = path.join(parent, "dangling-vault");
+    await fs.symlink(path.join(parent, "does-not-exist-target"), danglingVault, "dir");
+    await expect(dataImport(config(danglingVault), captureIo().io, archivePath, { yes: true }))
+      .rejects.toThrow(/unsafe symlink path/);
   });
 });

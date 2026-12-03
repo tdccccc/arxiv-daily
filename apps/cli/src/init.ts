@@ -70,9 +70,28 @@ function validateTopicDirection(value: string): string | undefined {
   if (!text) return "Required — one sentence describing the papers this topic should keep";
   if (PLACEHOLDER_DIRECTION.test(text)) return "Replace the example with your own research direction";
   if (text.length > DIRECTION_TEXT_MAX_LENGTH) {
-    return `A topic description can have at most ${DIRECTION_TEXT_MAX_LENGTH} characters`;
+    return `A research direction can have at most ${DIRECTION_TEXT_MAX_LENGTH} characters`;
   }
   return undefined;
+}
+
+function validateScheduleTime(value: string): string | undefined {
+  const trimmed = value.trim();
+  if (!/^\d{1,2}:\d{2}$/.test(trimmed)) {
+    return "Use 24-hour HH:MM (e.g. 09:30)";
+  }
+  const [hs, ms] = trimmed.split(":");
+  const h = Number(hs);
+  const m = Number(ms);
+  if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 23 || m < 0 || m > 59) {
+    return "Use a valid 24-hour time between 00:00 and 23:59";
+  }
+  return undefined;
+}
+
+function normalizeScheduleTime(value: string): string {
+  const [hs, ms] = value.trim().split(":");
+  return `${String(Number(hs)).padStart(2, "0")}:${ms}`;
 }
 
 type StepId =
@@ -131,7 +150,7 @@ interface WizardState {
   summaryLanguage: "zh" | "en";
   topicName: string;
   topicTag: string;
-  topicDescription: string;
+  topicDirection: string;
   topicDetail: boolean;
   linkStyle: "wikilink" | "relative";
   logLevel: "debug" | "info" | "warn" | "error";
@@ -149,8 +168,18 @@ function cancelled(value: unknown): boolean {
 }
 
 function prevStep(id: StepId): StepId | null {
-  const i = STEP_ORDER.indexOf(id);
-  return i > 0 ? STEP_ORDER[i - 1]! : null;
+  let i = STEP_ORDER.indexOf(id) - 1;
+  while (i >= 0) {
+    const candidate = STEP_ORDER[i]!;
+    // chatTest is an automatic verification step after thinking, never a manual back target
+    // (stepping back onto it when tryFetch === false or after a passing check bounces back to email).
+    if (candidate === "chatTest") {
+      i -= 1;
+      continue;
+    }
+    return candidate;
+  }
+  return null;
 }
 
 function nextStep(id: StepId): StepId | null {
@@ -273,7 +302,7 @@ export async function runInit(opts: InitOptions = {}): Promise<number> {
     summaryLanguage: "zh",
     topicName: "My research",
     topicTag: "my-research",
-    topicDescription: "",
+    topicDirection: "",
     topicDetail: false,
     linkStyle: "wikilink",
     logLevel: "info",
@@ -316,7 +345,7 @@ export async function runInit(opts: InitOptions = {}): Promise<number> {
     topic: {
       name: state.topicName,
       tag: state.topicTag,
-      description: state.topicDescription,
+      directions: [state.topicDirection],
       detail: state.topicDetail,
     },
     email: {
@@ -360,7 +389,7 @@ export async function runInit(opts: InitOptions = {}): Promise<number> {
     "  Optional: arxiv-daily email test  then set email.enabled = true",
     "  Optional: [schedule] enabled = true → arxiv-daily schedule install",
     "",
-    "Tip: schema_version at the bottom of the file is for migrations — leave it alone.",
+    "Tip: schema_version at the top of the file is for migrations — leave it alone.",
   ].join("\n");
 
   if (useClack) p.outro(nextSteps);
@@ -845,15 +874,15 @@ async function runStep(
       });
       if (tag.nav !== "next") return tag.nav;
       state.topicTag = tag.value.trim() || "my-research";
-      const desc = await askText(opts, {
-        message: "Topic description (one sentence the daily filter judges papers against)",
+      const dir = await askText(opts, {
+        message: "Research direction (one sentence the daily filter judges papers against)",
         placeholder: "e.g. photometric redshift estimation for galaxy surveys; not instrumentation",
-        initialValue: state.topicDescription,
+        initialValue: state.topicDirection,
         allowBack: true,
         validate: validateTopicDirection,
       });
-      if (desc.nav !== "next") return desc.nav;
-      state.topicDescription = desc.value.trim();
+      if (dir.nav !== "next") return dir.nav;
+      state.topicDirection = dir.value.trim();
       return "next";
     }
     case "defaults": {
@@ -899,9 +928,10 @@ async function runStep(
           message: `Daily run time HH:MM (default: ${state.scheduleOn})`,
           initialValue: state.scheduleOn,
           allowBack: true,
+          validate: validateScheduleTime,
         });
         if (on.nav !== "next") return on.nav;
-        if (on.value.trim()) state.scheduleOn = on.value.trim();
+        if (on.value.trim()) state.scheduleOn = normalizeScheduleTime(on.value);
         const wd = await askConfirm(opts, {
           message: "Weekdays only? (default: Yes)",
           initialValue: state.scheduleWeekdaysOnly,
@@ -1272,7 +1302,13 @@ export function renderInitToml(input: {
   categories: string[];
   timezone: string;
   summaryLanguage: string;
-  topic: { name: string; tag: string; description: string; detail: boolean };
+  topic: {
+    name: string;
+    tag: string;
+    directions?: string[];
+    description?: string;
+    detail: boolean;
+  };
   email: {
     enabled: boolean;
     mode: "self" | "hosted";
@@ -1291,6 +1327,12 @@ export function renderInitToml(input: {
   };
 }): string {
   const cats = input.categories.map((c) => tomlString(c)).join(", ");
+  const rawDirections = input.topic.directions ?? (input.topic.description ? [input.topic.description] : []);
+  const directions = rawDirections
+    .map((text) => text.trim())
+    .filter(Boolean)
+    .map((text) => `{ text = ${tomlString(text)}, origin = "manual" }`)
+    .join(", ");
   return `# =============================================================================
 # arXiv Daily — CLI config
 # Path: ~/.config/arxiv-daily/config.toml  (or $XDG_CONFIG_HOME/...)
@@ -1302,6 +1344,10 @@ export function renderInitToml(input: {
 #   - Keep key names; only replace secret values
 # Run: arxiv-daily run --today
 # =============================================================================
+
+# Do not change unless a release note tells you to.
+# Used only for future config format migrations.
+schema_version = 1
 
 # Folder where daily/ and papers/ are written (absolute path recommended)
 vault_root = ${tomlString(input.vaultRoot)}
@@ -1326,11 +1372,11 @@ categories = [${cats}]
 timezone = ${tomlString(input.timezone)}
 
 # Duplicate the whole [[arxiv.topics]] block to add more topics.
-# Clearer description → better filtering.
+# Clearer directions → better filtering.
 [[arxiv.topics]]
 name = ${tomlString(input.topic.name)}
 tag = ${tomlString(input.topic.tag)}
-description = ${tomlString(input.topic.description)}
+directions = [${directions}]
 # true = auto-generate paper notes (longer per-paper summaries) for this topic
 detail = ${input.topic.detail}
 
@@ -1373,10 +1419,6 @@ weekdays_only = ${input.schedule.weekdaysOnly}
 log_level = ${tomlString(input.logLevel)}
 # Papers summarized at once (1-8, default 3); lower it if the provider rate-limits you
 # generation_concurrency = 3
-
-# Do not change unless a release note tells you to.
-# Used only for future config format migrations.
-schema_version = 1
 `;
 }
 

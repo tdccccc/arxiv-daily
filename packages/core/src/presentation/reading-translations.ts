@@ -253,6 +253,27 @@ export const readingMessages: Array<readonly [zh: string, en: string]> = [
     "Read full daily report ↗"
   ],
   [
+    "研究问题",
+    "Research problem"
+  ],
+  [
+    "方法设计",
+    "Method design"
+  ],
+  [
+    "核心结果",
+    "Core results"
+  ],
+  [
+    "研究价值",
+    "Research value"
+  ],
+  [
+    "适用边界",
+    "Scope and limits"
+  ],
+  // Legacy summary field labels retained for older callers.
+  [
     "核心问题",
     "Core problem"
   ],
@@ -347,6 +368,10 @@ export const readingMessages: Array<readonly [zh: string, en: string]> = [
   [
     "生成暂时失败，可以重试。",
     "Generation temporarily failed. You can retry."
+  ],
+  [
+    "生成已停止，修正设置后可以手动重试。",
+    "Generation stopped. Fix your settings, then retry manually."
   ],
   [
     "生成已停止，当前流程不会再次生成此日期。",

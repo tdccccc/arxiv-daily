@@ -507,3 +507,56 @@ it('asks before discarding a typed first-run business draft blocked by a missing
  await vi.waitFor(() => expect(root.querySelector('dialog')).toBeNull());
  expect(fetcher.mock.calls.some(([u, init]) => String(u) === 'api/settings' && (init as RequestInit | undefined)?.method === 'POST')).toBe(false);
 });
+
+it('scrolls and focuses the Personal Library consent prompt when Build index asks for authorization', async () => {
+ setUiLanguage('en');
+ const disclosure = {
+  selectedRoot: '/pdfs',
+  eligibleExtensions: ['.pdf'],
+  processingDepth: 'metadata-and-abstracts',
+  endpoint: 'https://api.example/v1',
+  authorizationFingerprint: 'fp-consent',
+ };
+ const scrollIntoView = vi.fn();
+ const originalScroll = HTMLElement.prototype.scrollIntoView;
+ HTMLElement.prototype.scrollIntoView = scrollIntoView;
+ try {
+  const { root } = setup(false, false, undefined, path =>
+   path === 'api/settings/library'
+    ? json({ status: { kind: 'authorization-required', rootLabel: '/pdfs' }, disclosure })
+    : undefined,
+  );
+  await vi.waitFor(() => expect(root.querySelector('.paper-workspace')).toBeTruthy());
+  root.querySelector<HTMLButtonElement>('[data-action="settings"]')!.click();
+  await vi.waitFor(() => expect(root.querySelector('[data-settings="library-build"]')).toBeTruthy());
+  root.querySelector<HTMLButtonElement>('[data-settings="library-build"]')!.click();
+  await vi.waitFor(() => expect(root.querySelector('[data-settings="confirm-library-build"]')).toBeTruthy());
+  expect(scrollIntoView).toHaveBeenCalled();
+  expect(document.activeElement).toBe(root.querySelector('[data-settings="confirm-library-build"]'));
+ } finally {
+  HTMLElement.prototype.scrollIntoView = originalScroll;
+ }
+});
+
+it.each(['zh', 'en'] as const)('uses Workbench-accurate help copy and localized getting-started link (%s)', async (language) => {
+ setUiLanguage(language);
+ const { root } = setup();
+ await vi.waitFor(() => expect(root.querySelector('.paper-workspace')).toBeTruthy());
+ root.querySelector<HTMLButtonElement>('[data-action="settings"]')!.click();
+ await vi.waitFor(() => expect(root.querySelector('.settings-form')).toBeTruthy());
+
+ const bugRow = root.querySelector('[data-setting-name="Report a bug"] .setting-item-description')?.textContent ?? '';
+ expect(bugRow).not.toContain('plugin version');
+ expect(bugRow).toContain(language === 'zh' ? '阅读工作台' : 'Reading Workbench');
+
+ const hostContext = root.querySelector('.settings-host-context')?.textContent ?? '';
+ expect(hostContext).not.toContain('DSH');
+ expect(hostContext).not.toContain('Claude Code');
+
+ const docLink = root.querySelector<HTMLAnchorElement>('[data-setting-name="Documentation"] a')!.getAttribute('href');
+ expect(docLink).toBe(
+  language === 'zh'
+   ? 'https://github.com/tdccccc/arxiv-daily/blob/main/docs/getting-started.zh-CN.md'
+   : 'https://github.com/tdccccc/arxiv-daily/blob/main/docs/getting-started.md',
+ );
+});

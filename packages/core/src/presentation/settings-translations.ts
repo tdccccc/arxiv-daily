@@ -285,8 +285,8 @@ export const settingsMessages: Array<readonly [zh: string, en: string]> = [
     "Local (offline, default)"
   ],
   [
-    "远程（较快，全文会发送到远端）",
-    "Remote (fast, full text leaves this device)"
+    "远程（标题和摘要会离开此设备）",
+    "Remote (titles and abstracts leave this device)"
   ],
   [
     "自行发送",
@@ -529,8 +529,8 @@ export const settingsMessages: Array<readonly [zh: string, en: string]> = [
     "Save root (absolute path on this device)"
   ],
   [
-    "模型 API 与 DSH / Claude Code 对话模型独立。密钥留空保留现有值。",
-    "The model API is independent of DSH / Claude Code chat. Leave keys blank to keep existing values."
+    "模型 API 独立配置，仅用于 arXiv Daily。密钥留空保留现有值。",
+    "The model API is configured independently for arXiv Daily. Leave keys blank to keep existing values."
   ],
   [
     "尚未保存密钥，请先输入。",
@@ -646,7 +646,7 @@ export const settingsMessages: Array<readonly [zh: string, en: string]> = [
   ],
   [
     "控制自动生成论文详细总结的频率，仅适用于开启“详细总结”的主题。手动总结论文不受影响。",
-    "How often the plugin writes a longer note for a paper. Only topics with Detail report turned on are considered. Manual “summarize paper” is unchanged."
+    "How often arXiv Daily writes a longer note for a paper. Only topics with Detail report turned on are considered. Manual “summarize paper” is unchanged."
   ],
   [
     "用于确定日报日期和定时任务的当前日期。",
@@ -674,7 +674,7 @@ export const settingsMessages: Array<readonly [zh: string, en: string]> = [
   ],
   [
     "检查是否有待生成日报的时间间隔，默认 20 分钟。",
-    "How often the plugin looks for a day that still needs a report. Default is 20 minutes."
+    "How often arXiv Daily looks for a day that still needs a report. Default is 20 minutes."
   ],
   [
     "选择 PDF 文件夹并建立搜索索引，与日报列表分开管理。",
@@ -729,6 +729,10 @@ export const settingsMessages: Array<readonly [zh: string, en: string]> = [
     "Opens a blank GitHub issue with the plugin version. A short description is enough."
   ],
   [
+    "打开面向阅读工作台的 GitHub 问题页面，简要描述即可。",
+    "Opens a blank GitHub issue for the Reading Workbench. A short description is enough."
+  ],
+  [
     "打开空白 GitHub 问题页面，可自由描述建议。",
     "Opens a blank GitHub issue. Write freely."
   ],
@@ -741,8 +745,8 @@ export const settingsMessages: Array<readonly [zh: string, en: string]> = [
     "When on, daily reports run automatically on weekdays (weekends are skipped)."
   ],
   [
-    "远程模式会将全文发送到嵌入 API。切换模式需重建索引。",
-    "Remote sends full text to an embeddings API. Switching modes rebuilds the index."
+    "远程模式会将标题和摘要发送至嵌入 API。切换模式后需要重建索引。",
+    "Remote sends titles and abstracts to an embeddings API. Switching modes rebuilds the index."
   ],
   [
     "本地模式在此设备上计算向量。有嵌入 API 时可切换到远程模式。",

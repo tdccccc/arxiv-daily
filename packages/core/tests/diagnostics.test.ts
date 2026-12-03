@@ -12,6 +12,8 @@ function makeSettings(overrides: Partial<PluginSettings> = {}): PluginSettings {
     output: { ...DEFAULT_SETTINGS.output, ...(overrides.output ?? {}) },
     schedule: { ...DEFAULT_SETTINGS.schedule, ...(overrides.schedule ?? {}) },
     advanced: { ...DEFAULT_SETTINGS.advanced, ...(overrides.advanced ?? {}) },
+    email: { ...DEFAULT_SETTINGS.email, ...(overrides.email ?? {}) },
+    embedding: { ...DEFAULT_SETTINGS.embedding, ...(overrides.embedding ?? {}) },
   };
 }
 
@@ -33,11 +35,15 @@ describe("buildDiagnosticsReport", () => {
             name: "Photo-z",
             tag: "photo-z",
             description: "private matching criteria",
+            directions: [
+              { id: "d1", text: "private matching criteria", origin: "manual" },
+              { id: "d2", text: "second private direction", origin: "library" },
+            ],
             detail: true,
           },
         ],
       },
-      schedule: { ...DEFAULT_SETTINGS.schedule, enabled: true },
+      schedule: { ...DEFAULT_SETTINGS.schedule, enabled: true, runAtLocal: "08:30", runUntilLocal: "19:45" },
     });
     const runState: RunState = {
       "2026-06-11": {
@@ -66,8 +72,13 @@ describe("buildDiagnosticsReport", () => {
     expect(report).toContain("model: test-model");
     expect(report).toContain("apiKeySet: yes");
     expect(report).toContain("linkStyle: wikilink");
+    expect(report).toContain("runAtLocal: 08:30");
+    expect(report).toContain("runUntilLocal: 19:45");
+    expect(report).toContain('name="Photo-z", tag="photo-z", detail=true, directionCount=2');
+    expect(report).not.toContain("hasDescription=");
     expect(report).not.toContain("sk-secret-value");
     expect(report).not.toContain("private matching criteria");
+    expect(report).not.toContain("second private direction");
     expect(report).toContain("localDate: 2026-06-11");
     expect(report).toContain("localWeekday: Thursday");
     expect(report).toContain("2026-06-11: state=failed_transient, weekend=no, attempts=2");
@@ -76,20 +87,35 @@ describe("buildDiagnosticsReport", () => {
   });
 
   it("redacts secrets embedded in URLs and diagnostic errors", () => {
-    const secret = "sk-complete-secret-value";
+    const llmSecret = "sk-complete-secret-value";
+    const emailApiKey = "re_resend_secret_token_42";
+    const hostedToken = "hosted_device_secret_99";
+    const embeddingApiKey = "emb_remote_secret_77";
     const report = buildDiagnosticsReport({
       settings: makeSettings({
-        llm: { ...DEFAULT_SETTINGS.llm, apiKey: secret, baseUrl: `https://example.test/v1?api_key=${secret}` },
+        llm: { ...DEFAULT_SETTINGS.llm, apiKey: llmSecret, baseUrl: `https://example.test/v1?api_key=${llmSecret}` },
+        email: { ...DEFAULT_SETTINGS.email, apiKey: emailApiKey, hostedToken },
+        embedding: { ...DEFAULT_SETTINGS.embedding, apiKey: embeddingApiKey },
       }),
       runState: {
         "2026-07-16": {
           status: "failed_transient", attempts: 1, lastAttempt: 1,
-          error: `provider echoed Bearer ${secret}`,
+          error: `provider echoed ${llmSecret} ${emailApiKey}`,
+        },
+        "2026-07-15": {
+          status: "failed_transient", attempts: 1, lastAttempt: 1,
+          error: `hosted ${hostedToken} embed ${embeddingApiKey}`,
         },
       },
-      paperIndex: { path: `index?token=${secret}`, exists: false, error: secret },
+      paperIndex: {
+        path: `index?token=${llmSecret}`,
+        exists: false,
+        error: `${llmSecret} ${emailApiKey} ${hostedToken} ${embeddingApiKey}`,
+      },
     });
-    expect(report).not.toContain(secret);
+    for (const secret of [llmSecret, emailApiKey, hostedToken, embeddingApiKey]) {
+      expect(report).not.toContain(secret);
+    }
     expect(report).not.toContain("sk-complete");
   });
 

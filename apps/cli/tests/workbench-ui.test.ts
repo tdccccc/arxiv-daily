@@ -255,3 +255,37 @@ it("shows a run the server started on its own on an idle page, refreshes when it
   // Later idle polls return the same finished run and do not bring the tray back.
   expect(root.querySelector(".run-tray")?.hidden).toBe(true);
 });
+
+it("persists reading fontSize via api/preferences and restores it on remount without localStorage", async () => {
+  let savedFontSize = 17;
+  const posts: unknown[] = [];
+  const { root } = setup((url, init) => {
+    if (url.pathname.endsWith("api/preferences")) {
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { fontSize?: number };
+        posts.push(body);
+        if (typeof body.fontSize === "number") savedFontSize = body.fontSize;
+      }
+      return json({ sidebarWidth: null, sidebarCollapsed: false, fontSize: savedFontSize, appearance: { language: "zh", theme: "light" } });
+    }
+    if (url.pathname.endsWith("api/runs/current")) return json({ run: null });
+  }, 10_000, 0);
+
+  await vi.waitFor(() => expect(root.querySelector('[data-action="font-up"]')).toBeTruthy());
+  expect(root.style.getPropertyValue("--reading-size")).toBe("17px");
+  root.querySelector<HTMLButtonElement>('[data-action="font-up"]')!.click();
+  root.querySelector<HTMLButtonElement>('[data-action="font-up"]')!.click();
+  expect(root.style.getPropertyValue("--reading-size")).toBe("19px");
+  await vi.waitFor(() => expect(savedFontSize).toBe(19));
+  expect(posts.some(body => (body as { fontSize?: number }).fontSize === 19)).toBe(true);
+  expect(localStorage.getItem("arxiv-daily-reader:font-size")).toBeNull();
+
+  // Remount on a fresh root (simulating a new ephemeral port origin) and verify fontSize restores from api/preferences.
+  const { root: restarted } = setup((url) => {
+    if (url.pathname.endsWith("api/preferences")) {
+      return json({ sidebarWidth: null, sidebarCollapsed: false, fontSize: savedFontSize, appearance: { language: "zh", theme: "light" } });
+    }
+    if (url.pathname.endsWith("api/runs/current")) return json({ run: null });
+  }, 10_000, 0);
+  await vi.waitFor(() => expect(restarted.style.getPropertyValue("--reading-size")).toBe("19px"));
+});

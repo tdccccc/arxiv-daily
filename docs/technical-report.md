@@ -2,35 +2,34 @@
 
 ## Scope and System Overview
 
-arXiv Daily 是一个以研究主题过滤 arXiv 论文、生成 Markdown 日报/详报，并支持定时调度与邮件投递的系统。当前主实现是 TypeScript monorepo（版本 `0.4.1`），围绕 host-neutral 业务核 `@arxiv-daily/core` 组织：
+arXiv Daily 是一个以研究主题与具体方向过滤 arXiv 论文、生成 Markdown 日报/论文总结，并支持个人文献库引导发现、阅读工作台、定时调度与邮件投递的系统。当前主实现是 TypeScript monorepo（版本 `0.6.7`），围绕 host-neutral 业务核 `@arxiv-daily/core` 组织：
 
-- **Obsidian 插件**（`plugin/`，清单 id `arxiv-daily`，`isDesktopOnly: true`）提供设置页、命令、状态栏与 Dashboard 视图，并在进程内运行调度器；
-- **Node CLI**（`apps/cli/`，npm 包名 `arxiv-daily`）读取固定路径 `config.toml`，提供单次运行、crontab 安装、数据导入导出与邮件命令；
+- **Obsidian 插件**（`plugin/`，清单 id `arxiv-daily`，`isDesktopOnly: true`）提供设置页、命令、状态栏、个人文献库界面与 Dashboard 视图，并在进程内运行调度器；
+- **Node CLI 与本地阅读工作台**（`apps/cli/`，npm 包名 `arxiv-daily`）读取固定路径 `config.toml`，提供单次运行、crontab 安装、个人文献库命令、数据导入导出、邮件命令，以及监听 `127.0.0.1` 的本地浏览器阅读工作台（`arxiv-daily ui`，内置图形设置、日历/论文阅读、阅读标记与可选 `workbench_schedule`）；
+- **DSH 集成插件**（`extensions/dsh-arxiv-daily/`，独立 npm 包 `dsh-arxiv-daily`，未进根 workspaces，版本独立）在 DeepSeek Harness 侧栏中嵌入本机运行的 `arxiv-daily ui` 工作台并复用 CLI 配置与共享 Vault，Agent 对话保持为辅助入口；
 - **Cloudflare Worker 邮件中继**（`services/email-relay/`，不在根 npm workspaces，包版本独立）实现官方代发（Beta）的验证与投递；
 - 根目录 `arxiv_daily.py` 为兼容壳：若 `apps/cli/dist/arxiv-daily-cli.cjs` 存在则转发 argv（无参时默认 `run --today`）；
-- **VS Code companion**（`extensions/vscode-arxiv-daily/`，未进根 workspaces，版本独立）提供 vault 探测、Paper Index Dashboard，以及通过当前 CLI 契约执行今日运行和按 ID 摘要。
+- **VS Code companion**（`extensions/vscode-arxiv-daily/`，未进根 workspaces，版本独立）内联打包 `@arxiv-daily/core` 与 `@arxiv-daily/node-runtime`（`out/extension.js`），提供 vault 探测、经 Core `PaperIndexStore` 与跨进程锁访问的 Paper Index Dashboard，以及通过当前 CLI 契约执行今日运行和按 ID 总结。
 
-业务核通过 `HostAdapters`（HTTP、存储、密钥、进度、资源打开、标记解析）与具体运行时解耦。插件与 CLI 分别注入 Obsidian / Node 适配层后，共享 `ArxivPipeline`、状态/索引与投递编排；调度语义在两端不同（见下文）。
+业务核通过 `HostAdapters`（HTTP、存储、密钥、进度、资源打开、标记解析）与具体运行时解耦。插件与 CLI 分别注入 Obsidian / Node 适配层后，共享 `ArxivPipeline`、个人文献库工作流、共享设置 schema、状态/索引与投递编排；调度语义在两端不同（见下文）。
 
 ## Runtime and Technology Stack
 
 | 层次 | 技术 | 在本项目中的职责 |
 | --- | --- | --- |
 | 语言/运行时 | TypeScript（ES2022）、Node.js `>=20.19.0` | 全仓源码与 CLI/构建；CI 使用 Node 20.19.0 与 22.17.0 |
-| 包管理 | npm workspaces | 根工作区：`packages/*`、`apps/*`、`plugin`；email relay 与 VS Code companion 各用独立 manifest/lockfile |
-| 业务核 | `@arxiv-daily/core` | 流水线、LLM、调度、索引、设置、邮件编排；生产第三方依赖仅 `pako` |
-| Node 宿主 | `@arxiv-daily/node-runtime` | `fetch`、文件系统、`EnvSecretProvider`、linkedom 等 |
-
-| Obsidian 宿主 | Obsidian Plugin API + `obsidian` 类型；内置 pdf.js（`loadPdfJs` → `window.pdfjsLib`） | Vault 读写、`requestUrl`、设置持久化、UI、PDF 全文提取 |
-| 本地嵌入 | `@huggingface/transformers` v4（onnxruntime-web，q8；插件运行时依赖，esbuild 打包） | 插件宿主内 CPU 全文嵌入（multilingual-e5-small）；`pdfjs-dist` 仅作 devDependency 供 Node 侧验证注入 |
-| VS Code companion | VS Code Extension API `^1.90.0` | `workspace.fs` Dashboard 与 `ProcessExecution` CLI 任务 |
-
-
+| 包管理 | npm workspaces | 根工作区：`packages/*`、`apps/*`、`plugin`；email relay、VS Code companion 与 DSH 插件各用独立 manifest/lockfile |
+| 业务核 | `@arxiv-daily/core` | 流水线、LLM、调度、个人文献库（标题与摘要检索及方向建议）、共享设置 schema 与双语 UI 文案、索引、邮件编排；生产第三方依赖仅 `pako` |
+| Node 宿主 | `@arxiv-daily/node-runtime` | `fetch`、文件系统、跨进程文件锁、Node-API v8 原生私有存储、只读文献库边界、`EnvSecretProvider`、linkedom 等 |
+| Obsidian 宿主 | Obsidian Plugin API + `obsidian` 类型；内置 pdf.js（`loadPdfJs` → `window.pdfjsLib`） | Vault 读写、`requestUrl`、设置持久化、UI、本地 PDF 首页/前页标题与摘要提取（ADR 0013） |
+| 本地嵌入 | `@huggingface/transformers` v4（onnxruntime-web，q8，384 维 `multilingual-e5-small`；插件 esbuild 打包，CLI/工作台使用 `tools/node-library-runtime/`） | CPU 上对论文**标题与摘要**做本地嵌入，单 ONNX 会话在搜索、建索引与诊断间复用（`0.6.7`）；`pdfjs-dist` 供 Node 运行时与测试使用 |
+| 本地阅读工作台与 DSH 扩展 | `127.0.0.1` HTTP 服务、`markdown-it`、`katex`；DSH 扩展（Node `>=22.19.0`） | 浏览器阅读日报/论文总结、图形化设置、文献库浏览与方向审核；DSH 侧栏嵌入同一工作台 |
+| VS Code companion | VS Code Extension API `^1.90.0` + esbuild 单包（内联 Core 与 node-runtime） | 共享 `PaperIndexStore` + 跨进程锁的 Dashboard 与 `ProcessExecution` CLI 任务 |
 | 构建 | esbuild | 插件打 `main.js`；CLI 打 `dist/arxiv-daily-cli.cjs`（并复制到 `plugin/arxiv-daily-cli.cjs`） |
-| 测试/类型 | Vitest、`tsc --noEmit`、ESLint（含 `eslint-plugin-obsidianmd`） | 工作区测试；边界检查脚本 |
+| 测试/类型 | Vitest、`tsc --noEmit`、ESLint（含 `eslint-plugin-obsidianmd`） | 工作区测试；边界与产品单元检查脚本 |
 | 邮件 | Resend HTTP API；Cloudflare Workers + KV + Durable Objects | 自发送与官方代发 |
 | 外部数据 | arXiv HTML/Atom/源码页 | 论文发现与正文抽取 |
-| LLM | OpenAI 兼容 Chat Completions / 官方 Anthropic Messages（SSE 响应） | 过滤、详报选择、日总结/详报摘要 |
+| LLM | OpenAI 兼容 Chat Completions / 官方 Anthropic Messages（SSE 响应） | 过滤、详报选择、日总结/论文总结、个人文献库方向组织 |
 
 ## Frameworks and Responsibilities
 
@@ -44,12 +43,12 @@ arXiv Daily 是一个以研究主题过滤 arXiv 论文、生成 Markdown 日报
 - **流水线**（`ArxivPipeline`）：按日生成日报与可选详报；结果 kind 为 `completed | pending | cancelled | failed_transient | failed_permanent`。
 - **LLM**（`LlmClient`）：流式调用、客户端内瞬态重试、thinking/reasoning 参数、模型列表探测、敏感信息脱敏。
 - **调度**（`SchedulerService` / `SchedulerDriver`）：本地时间窗、回看窗口、周末跳过、运行锁、状态机与历史记录；公开 API 主要在 `SchedulerService`（`tick`、`tickToday`、`tickTodayScheduled`、`runForDateNow`、`forceRunForDate`、`retryFailedInLookback`、`runAllPending` 等）。
-- **数据面**：`PaperIndexStore`、`StateStore`、`RunHistoryStore`、过滤/日总结 checkpoint、邮件 `delivery-state`。
-- **全文知识库**（`packages/core/src/library/fulltext/`）：全文索引与相似检索的 host-neutral 编排。Core 的通用 `DocumentParser` 契约以按阅读顺序排列的 `ParsedDocument` block、1-based 页码 locator、可选行级 layout 和显式 capability 描述结构化解析结果；当前 Obsidian 全文索引入口直接向 core 注入 PDF.js `DocumentParser`；不声明文档结构能力的逐页 block 经兼容投影后沿用既有分页分块语义，声明结构能力的 parser 则进入章节感知分块。旧 `PdfTextExtractor` 输入仍作为兼容入口。`EmbeddingModel`（文本批量 → Float32 向量）同样由宿主实现；端口声明 `prefixPolicy`（`e5` 或 `none`）——编排只在 e5 模型上应用 `applyEmbeddingPrefix` 的 query/passage 前缀，远程模型嵌入纯文本。`chunkFullText` 对逐页文本执行段落聚合 + 约 10% 重叠（token 估算 `ceil(chars/4)`）；`chunkParsedDocument` 对声明文档结构能力的 block 维护 heading stack，在章节边界内合并、切分和重叠。持久化 `EvidenceChunk` 含 canonical SHA-256 ID、正文、heading 上下文、起始页及可选结束页/block/bbox locator，并记录 parser、chunker 和 embedding-input derivation；当前 PDF.js page-only 路径保持旧 chunk 正文和 embedding 输入。旁路 store `FullTextKnowledgeBaseFileStore` 不写入 papers.json，路径按 scope/identification fingerprint 分片到 `<indexDir>/personal-library-knowledge-base/<scopeHex>/<idHex>/`：`manifest.json`（primary/backup、expectedRevision CAS、严格 decoder、语义重放幂等）为权威索引，`papers/<sha256(paperKey)>.json` 保存 chunk 证据与行主序 Float32 向量（base64 序列化，原子幂等重写）；schema v2 可读取 v1 manifest/paper 并在内存中补充 legacy derivation 和稳定 chunk ID，后续写入渐进升级，读取本身不重写旧文件；未来 schema 被明确拒绝，paper 保存和索引错误恢复都不会覆盖、删除或把对应 ready record 降级。非空知识库在索引入口拒绝切换 modelId，要求先删除重建。`indexPersonalLibraryFullText` 同时处理 catalog 中的 arXiv paper 与 unresolved PDF；fallback paperKey 为完整 PDF bytes 摘要 `file:sha256:<digest>`，文档和 manifest 同时保存 `contentHash`、相对文件路径、首页提取的可选标题及标题规则版本。同一内容的多个 unresolved 路径合并到一个文档；path/size/mtime 观测未变时复用已保存的内容摘要，观测变化时重读 PDF，因此改名后重新读取成功且内容未变时 paperKey 保持不变。缺少 `contentHash` 的 ready fallback 文档会在索引时按 PDF 摘要重新绑定键和路径并复用 chunks/vectors；fallback 标题规则版本当前为 5：标题提取优先使用宿主提供的文档元数据标题（`info.Title`，机器可读；垃圾元数据——路径、文件名、页码引用、arXiv stamp、LaTeX 残留——被拒绝，pdf.js 遗留的 HTML 实体如 `&ndash;`/`&#x00D7;` 被解码；若字体结果 token 集合已覆盖元数据且更长，如元数据丢失下标字符，则字体结果胜出），其次使用宿主提供的行级 typography layout（每行 text/fontSize/topFraction，与页文本同 hasEOL 行分组），core 按字号 band 选标题——逐行排除页边文本（基线在页框上方）、arXiv stamp、预印本编号/DOI，顶部条带（页高 13% 内）且下一 band 达最大字号 93% 时判定为期刊刊头跳过，run 装配跳过下标短行、作者行（姓名模式 + 首字母或 and 前瞻）断行，候选须过形状检查（长度、首字符、节标题/期刊引用/日期/email/URL 行），标题选中后以续行（小写开头、罗马数字部分、无姓名首字母的长短语）扩展；无 layout 的宿主回退到纯文本行启发式（arXiv/reprint 页眉与 `Advance Access …` 过滤仍在兜底路径）；manifest 中的版本不匹配时重新提取 PDF 文本并更新 `title` / `titleVersion`，保留已有 chunks/vectors。刷新提取失败会保留旧标题与旧版本，使下一轮索引继续重试；`titlesRefreshed` 统计成功执行的版本刷新，即使标题文本未变化也计数。arXiv paper 按 catalog observation fingerprint、模型 id 与已记录 derivation 增量复用，fallback 还可按内容摘要复用；从 v1 提升且没有原始 derivation 的记录可继续复用既有向量，新写入 v2 后 parser、chunker 或 embedding-input 版本变化会触发重建。新建文档的摘要准备、提取、嵌入或保存失败按论文写入 failed 记录并在后续索引重试；复用/迁移文档的加载或保存失败同样按论文隔离（记录 failed 并丢弃该论文遗留的旧文档，不中止整轮）。若重索引失败覆盖了先前 ready 的记录，对应的旧 paper 文档会被删除以免残留孤儿；剪枝以及最终 manifest 替换失败仍会中止整轮。paper 文件写入/删除与 manifest 替换不构成跨文件事务。`searchFullTextKnowledgeBase` 在任何查询嵌入前比对 manifest modelId 与当前嵌入模型，非空知识库模型不一致时抛错并要求删除重建；检索循环跳过加载失败（损坏）的文档并经可选 logger 记录警告。默认 `hybrid` 模式只生成一次查询向量：dense 分支通过 `searchKnowledgeBase` 对候选论文的全部 chunk 与查询向量做 corpus-level centering（减 chunk 均值后重归一化，可 `centerCorpus: false` 关闭），每篇以最佳 centered chunk cosine 形成论文级候选；lexical 分支使用 NFKC/Unicode token 与汉字 bigram，对本次 query terms 做两遍 chunk-level BM25 扫描，以每篇最佳 chunk 形成有界论文候选，并在同一 lexical rank 中保留标题 exact/prefix 和短查询 compact alias。两路先各自聚合到 paper，再以 RRF 融合；同一论文在每个通道只投一票，EvidenceChunk hits 按通道交错、chunk ID 去重并保留各自 `source` 与 `scoreKind`。`dense`/`lexical` 模式作为诊断入口，其中 lexical 不调用 embedding。普通搜索的 词法腿的 query 在核心检索入口按 BM25 的不同词上限（64）截断（`limitBm25QueryTerms`，不超限的文本原样使用，故粘贴整段摘要不再报错；dense 与 RRF 仍用完整文本）；相似论文入口显式以标题作为 lexical query，同时 dense 继续使用标题+摘要。返回值将最终 `rankingScore`/`rankingScoreKind` 与最佳 evidence `score`/`scoreKind` 分开，插件不把 RRF 或 BM25 分数显示成 cosine similarity：有 dense 证据时显示 best semantic evidence，否则显示 lexical match。chunk hits 携带 chunk ID、heading、page/block/bbox locator 与原文。当前文件型查询仍逐篇加载 JSON/base64 vectors，dense centering会复制候选向量；BM25 的同步两遍扫描也只能在 paper 加载边界检查取消。远程嵌入为 core 侧 `createRemoteEmbeddingModel`：OpenAI 兼容 `POST {baseUrl}/embeddings`（`{model, input}` → `{data:[{index, embedding}]}`），批量 ≤64、超时、逐响应断言维度；modelId 为 `remote:{model}:{dimension}`（不含端点 URL）。
-- **聚类与方向草案**（`packages/core/src/library/clustering/` 与 `personal-library-direction-proposer.ts`）：`buildClusteringInput` 从知识库按 recency 加载每篇 ready 论文的 chunk 向量（arXiv paperKey 的 YYMM 前缀新到旧、无日期的 fallback `file:sha256:` key 排在最后，长文截断到 80 chunk，上限 2000 篇）；`clusterPaperVectors` 做 single-linkage 聚类（Kruskal 合并）：corpus-level centering（减去语料 chunk 均值，抑制 e5-small 的饱和余弦中的公共学术方向）→ 论文间相似度 = 最强 chunk 对余弦（best-passage 证据，与检索同语义）→ 边按强度降序合并，在**相对停止线**（最强边的 `relativeStopRatio`，默认 0.65）处停——该相对规则对 e5 饱和/低分分布自适应，绝对阈值在该模型上实测不可靠 → 连通分量成簇、小于 `minClusterSize` 的进缓冲池（outlier pool），成员置信度 = 簇内最强边（clamp [0,1]）。方向生成入口 `proposeClusteredPersonalLibraryDirections`（schema v3）：校验 KB 与 catalog 的 scope/identification 指纹一致后，每簇一次有界 extraction 调用（复用 extraction system prompt 与 validation/重试），候选携带 `clusterMembers`（全成员 + 置信度），跳过跨簇 synthesis；`catalogInputPapers` 覆盖簇成员 ∪ 缓冲池，缓冲池由审核界面即时派生（`catalogInputPapers` − ∪`clusterMembers`）。
+- **数据面**：`PaperIndexStore`、`StateStore`、`RunHistoryStore`、`FilterDecisionRecordStore`（日报提交或无匹配完成后持久化每篇候选论文的紧凑筛选决定，按日期保留 180 天，不含原文摘要且永不作缓存复用）、过滤/日总结 checkpoint、邮件 `delivery-state`。
+- **个人文献库标题与摘要知识库**（`packages/core/src/library/fulltext/`，内部目录保留历史名，按 **ADR 0013** 只索引标题与摘要，不再切分或索引 PDF 全文正文）：host-neutral 的个人文献库索引与相似检索编排。宿主向 core 注入只读 `ScopedLibrarySource`、前页纯文本 `PdfTextExtractor`（只读取前几页用于未解析 PDF 的标题/摘要提取，结构化 PDF 解析 sidecar 已从设置界面移除）以及 `EmbeddingModel`（声明 `prefixPolicy` 为 `e5` 或 `none`：本地 `multilingual-e5-small` 应用 `query:`/`passage:` 前缀，远程 OpenAI 兼容模型 `createRemoteEmbeddingModel` 嵌入纯文本，`modelId` 为 `remote:{model}:{dimension}`，批量 ≤64 且逐响应校验维度）。每篇论文仅产出 1–2 个标题/摘要 chunk（已解析的 arXiv 论文直接使用 catalog 的权威标题与摘要；未解析本地 PDF 使用 `file:sha256:<digest>` 作为 fallback `paperKey`，通过 `extractTitleFromFirstPage` 与 `extractAbstractFromPages` 从前页提取标题与摘要，标题优先取机器可读 `info.Title` → 行级字号 layout band → 纯文本启发式）。旁路存储 `FullTextKnowledgeBaseFileStore` 位于 `<indexDir>/personal-library-knowledge-base/<scopeHex>/<idHex>/`（不写入 `papers.json`）：`manifest.json`（primary/backup、expectedRevision CAS、严格 decoder）为权威索引，`papers/<sha256(paperKey)>.json` 保存每篇文档与 Float32 向量，配套 `FullTextGenerationIndexStore` 维护不可变分代（generation）BM25 与稠密索引；建索引先提交新 manifest 再清理过时论文文件（`0.6.7`），取消或切换模型失败时保留先前可读索引，旧搜索索引版本需在关闭其他客户端后手动执行清理命令回收（`maintainPersonalLibraryFullTextGenerations` / `library maintain --other-clients-closed`）。检索支持 `hybrid`（默认，corpus-level centering 稠密召回 + 分代 BM25 词法召回，词法查询经 `limitBm25QueryTerms` 上限 64 个不同词截断，两路按论文级 RRF 融合）、`dense` 与 `lexical`（离线、不调嵌入）；界面只展示排序后的论文与本地 PDF 打开入口，不展示段落摘录（因摘要以下内容未建立索引）。
+- **紧密聚类与主题/方向组织**（`packages/core/src/library/clustering/`、`personal-library-topic-organization.ts` 与 `personal-library-direction-proposer.ts`，按 **ADR 0012 / ADR 0014**）：不再使用旧版按簇独立提取（schema v3）或独立确认画像文档。`buildClusteringInput` 从标题/摘要知识库按新近度选取 ready 论文向量，经 `clusterPaperVectors`（corpus-level centering + 相对停止线 single-linkage）形成紧凑证据组；随后由模型执行完整划分组织（提案 **schema v6**）：首次扫描（尚无主题时）将全部证据组组织为 2–4 个主题、每主题 1–2 条宽泛的一行研究方向；后续扫描读取现有主题与方向文本，将每个证据组明确归入“已有方向覆盖（`coveredGroups`）”、“已有主题下的新方向”或“建议新主题”。大规模文献库采用带完整摘要的有界分批与多轮归并（bounded batch + reduction），每轮严格校验所有证据组恰好归属一次，未成簇论文留在文献库概览中供检查。
 - **文献库变化提醒与新论文重扫**（`packages/core/src/library/personal-library-change.ts`、`library-workflow.ts`、`personal-library-direction-proposer.ts`，ADR 0015 §3–4；取代已删除的 ADR 0007 增量放置/缓冲池/建议文档代码）：文献库建议基于“主题（topic）包含一行方向（direction）”模型（ADR 0012/0014）。每份提案记录它已计入的论文集合 `accountedPaperKeys`（含前序提案已计入的论文），`listUnaccountedLibraryPapers` 只读知识库 manifest 记录（不读向量、不调模型、不需要许可），用与首次扫描相同的输入选择（`selectLibraryScanCandidates`：ready 论文按新近度、同标题合并、数量上限）求出尚未被任何扫描计入的论文；传入 catalog 时再排除扫描无法使用的论文（既无 catalog 元数据又无已索引标题），使提示的数字等于更新实际会发送的数字。建索引前（插件“索引”、CLI `library index`，由 `LibraryWorkflow.index` 与插件共用 `detectPersonalLibraryFolderChange`）先做一次本地文件清单（不读文件、不联网），按与扫描相同的规则（仅可识别扩展名的普通文件，以路径+大小+修改时间的观察指纹比对 catalog 记录；改名/移动视为删除加新增；截断清单不据此判定删除；失败项在目录未变时不重试）与上次扫描比较，只有目录有差异或从未扫描过才先扫描，扫描时 `reconcilePersonalLibraryCatalog` 只为 catalog 尚无的论文向 arXiv 查询元数据；目录未变则与此前一致（不扫描、不联网），清单失败时按旧 catalog 继续。索引完成后若该数达到 `LIBRARY_CHANGE_NUDGE_COUNT`（3，沿用 ADR 0007 缓冲池触发值，是提示频率启发值而非相似度阈值）且已有提案，插件发一条带按钮的 Notice 打开复审弹窗；提示只做提醒，不启动扫描、不调用模型、不改动任何主题或方向，计数失败只意味着不提示，绝不使索引失败。研究者在弹窗（或 CLI `library propose --new`、工作台）发起新论文重扫时，`proposeNewPapersPersonalLibraryDirections` 只把这些新论文连同现有主题与方向文本发给模型，沿用 ADR 0014 §2 的语义放置（归入已有方向、归入已有主题下的新方向、或提议新主题），结果是替换当前提案的新提案并携带已计入集合，仍走既有复审/预览/接受流程；没有可比较的提案与主题时回退为整库扫描并如实说明，没有新论文时不调用模型也不保存。不存在单独的建议文档、建议队列或重复运行命令，也不再有向量阈值放置、缓冲池重聚类，以及 attach/split/merge 建议与方向锁定。
 - **投递编排**（`deliverDailyEmailIfEnabled`）：self Resend 与 hosted 中继；返回 `DeliverEmailResult`，失败不回写流水线 run-state。
-- **设置**：`PluginSettings`、默认值、校验、迁移、主题模板、详情选择策略。
+- **设置与共享展示层**：`PluginSettings`、默认值、校验、迁移、共享业务设置 schema（`packages/core/src/settings/schema.ts`）、界面外观偏好（`appearance.ts`）、共享双语 UI 词表（`packages/core/src/presentation/{reading,settings,workbench}-translations.ts`）、主题模板、详情选择策略。
 
 core 源码禁止 Node 内置模块、未白名单第三方，以及 `process`/`Buffer`（`scripts/check-boundaries.mjs`）。
 
@@ -69,31 +68,35 @@ core 源码禁止 Node 内置模块、未白名单第三方，以及 `process`/`
 
 `ArxivDailyPlugin`（`plugin/main.ts`）在 `onload` 中：加载设置与状态 → 构建 host → 状态栏进度 → `SchedulerService` → 注册设置页/Dashboard/命令；`schedule.enabled` 时启动进程内调度。卸载时停止调度、取消活动操作，并中止正在运行的个人文献库 inventory。
 
-插件设置页的 **Personal library** 组可通过 Obsidian 桌面宿主的 Electron 目录选择器连接一个 Vault 内或 Vault 外目录。`selectLibraryRoot` 调用窄入口 `openObsidianLibrarySource`，后者只桥接 `@arxiv-daily/node-runtime/scoped-library-source`；成功打开后保存 canonical root 与文件系统 identity。用户可在不授予模型处理许可的情况下运行本地只读 inventory preview；Node scoped source 对 inventory 中的非符号链接条目使用 `lstat` 分类，文件条目带有 size 与 mtime 观测，符号链接不被跟随。其默认边界为 10,000 个 inventory 条目、16 层目录和 25 MiB 单文件读取上限；读取 range 前也按整文件 size 执行该上限，因此更大的 PDF 无法进入内容识别或全文索引。设置页将 PDF 标为 eligible，将其他文件类型、符号链接和特殊条目标为 ignored，并在 modal 中对每组最多显示 100 条路径。
+插件设置页的 **Personal library** 组可通过 Obsidian 桌面宿主的 Electron 目录选择器连接一个 Vault 内或 Vault 外目录。`selectLibraryRoot` 调用窄入口 `openObsidianLibrarySource`，后者只桥接 `@arxiv-daily/node-runtime/scoped-library-source`；成功打开后保存 canonical root 与文件系统 identity。用户可在不授予模型处理许可的情况下运行本地只读 inventory preview；Node scoped source 对 inventory 中的非符号链接条目使用 `lstat` 分类，文件条目带有 size 与 mtime 观测，符号链接不被跟随。其默认边界为 10,000 个 inventory 条目、16 层目录和 25 MiB 单文件读取上限；读取 range 前也按整文件 size 执行该上限，因此更大的 PDF 无法进入内容识别或标题与摘要索引。设置页将 PDF 标为 eligible，将其他文件类型、符号链接和特殊条目标为 ignored，并在 modal 中对每组最多显示 100 条路径。
 
-模型处理许可是独立的插件本地状态。授权 modal 展示 canonical folder、eligible extensions、处理深度和脱敏后的 Chat Completions endpoint（远程嵌入开启时另展示 embedding endpoint 与 full-text 深度，ADR 0008）；确认时必须提交与展示内容相同的 fingerprint。fingerprint 绑定 root path、文件系统 identity、扩展名集合、处理深度和端点（LLM endpoint，远程嵌入开启时含 embedding endpoint digest），不绑定 API key、模型或 thinking 参数。目录、identity、端点、扩展名或处理深度变化会使授权失效；远程嵌入授权以 `full-text` 深度记录；Revoke 只移除模型处理许可，不断开本地只读目录。
+模型处理许可是独立的插件本地状态。授权 modal 展示 canonical folder、eligible extensions、实际披露范围（标题与摘要，遵循 ADR 0013，同时保留既有存储深度 token 与失效规则以保持兼容）和脱敏后的 Chat Completions endpoint（远程嵌入开启时另展示 embedding endpoint，ADR 0008）；确认时必须提交与展示内容相同的 fingerprint。fingerprint 绑定 root path、文件系统 identity、扩展名集合、处理深度和端点（LLM endpoint，远程嵌入开启时含 embedding endpoint digest），不绑定 API key、模型或 thinking 参数。目录、identity、端点、扩展名或处理深度变化会使授权失效，并取消正在运行的远程索引；Revoke 只移除模型处理许可，不断开本地只读目录。
 
 连接目录后，用户还可显式执行 **Scan library** 或 **Reload catalog**，两者不要求模型处理许可。扫描先从 eligible PDF 的逻辑文件名识别现代 arXiv ID；文件名没有 ID 时，插件经 scoped source 分别读取文件头部至多 4 MiB 和尾部至多 1 MiB，`extractPdfIdentificationEvidence` 在有界解压预算内检查每个成功解压内容流所提取文本的前 512 个字符、XMP ID 和文档标题。PDF evidence parser 也可能返回 legacy arXiv ID，但 catalog identity 只接受规范化的现代 ID：插件仅直接采用可规范化的现代 evidence；direct evidence 若同时带有非 arXiv-stamp 的文档标题，先做严格 arXiv title search——命中**不同** ID 时判定 direct ID 为参考文献区误识别（如引用 "… arXiv:0912.0201 …" 恰好位于内容流前 512 字符）并采用搜索 ID，搜索失败/空/命中同 ID 则保留 direct ID；其他 direct evidence 若带可用标题则继续严格 arXiv title search，仍得不到现代 ID 时降级为 unresolved。Core reconciliation 对 host identifier 的返回值再次执行同一 modern-ID 校验，防止不受支持的值进入 metadata resolver 或 paperKey 构造。内容读取、证据提取或标题搜索失败也会降级为 unresolved；已经得到现代候选 ID 后，如果 arXiv metadata 拉取失败且 catalog 没有同 ID 的既有 metadata，该文件记为 failed。reconciliation 以 identification fingerprint、path、size、mtime 构造 observation fingerprint；filename-derived 文件按该观测复用，content-derived ready/unresolved 记录还须匹配 `PersonalLibraryFileIdentifier.version`，PDF 证据规则版本变化会让未变文件重新识别。它将 unresolved、unrelated 与暂时 failed 文件隔离，并把同一 arXiv 论文的多个 PDF 汇入一个 paper record。候选 canonical ID 通过现有 `ArxivFetcher.fetchMetadataByIds` 请求 arXiv Atom API；只有可用的 canonical metadata 或同 ID 的既有 paper metadata 能使文件成为 ready。
 
 `PersonalLibraryCatalogStore` 将严格版本化 catalog 保存到现有 Vault index root 下的 `personal-library-catalog.json`。store 使用宿主 `writeTextAtomic`、独立 `.backup` generation、同 adapter/path 的进程内 mutation queue、严格 decoder、scope/identification compatibility 检查与语义 revision；有效 backup recovery 会修复 primary。完整 inventory 会移除缺失文件贡献，truncated inventory 保留未观察到的旧记录。插件将扫描注册为 `personal-library-scan` operation；重复扫描被拒绝，卸载、目录变化和输出路径变化会请求取消；进入最终不可中断的 atomic promotion 后采用 commit-wins 语义。设置页只显示 revision 与 ready/papers/unresolved/unrelated/failed/truncated counts。
 
-全文知识库的 PDF 读取、文本提取与持久化均在本机；命令 `index-personal-library-fulltext` 与 `search-personal-library-fulltext`（`plugin/src/commands.ts` 的 `FullTextQueryModal` 输入查询）调用 `ArxivDailyPlugin.indexPersonalLibraryFullText` / `searchPersonalLibraryFullText`（`plugin/main.ts`），走 core 编排。索引流程：`loadPdfJs()` 就绪后由 `ObsidianPdfDocumentParser`（默认读 `window.pdfjsLib`，可注入）生成 `application/pdf` 的逐页 `ParsedDocument` block；该实现声明 page text、text layout 和 document metadata 三项能力，不声明语义文档结构。全文索引入口向 core 传入该 parser；`ObsidianPdfTextExtractor` 仍组合同一 parser，为诊断和旧调用方提供 `PdfExtractionResult` 兼容视图。PDF.js 提取中，空字符串 `TextItem` 携带 `hasEOL` 时会把换行保留到下一个非空 item，避免首页标题、页眉和作者行粘连；同时按 item transform 矩阵（字号 = c/d 缩放、基线 = f）构建每页行级 layout（text/fontSize/topFraction，页高来自 `page.view`），供 fallback 标题提取的字体结构规则使用；文档级 `getMetadata()` 读取 `info.Title` 作为元数据标题（缺失或读取失败降级为 undefined，不失败解析）；pdf.js 无 signal 参数，取消走 `loadingTask.destroy()` 且每个 await 与 AbortSignal 竞速；单页失败保留对应的空 page block，文档级失败抛错。`buildEmbeddingModel()` 按 `settings.embedding.mode` 选择本地 `createTransformersEmbeddingModel()`（transformers.js `feature-extraction`，`Xenova/multilingual-e5-small` q8，384 维；批量 ≤8 条、批量间让出事件循环）或远程 `createRemoteEmbeddingModel`（OpenAI 兼容端点，需完整配置与 full-text 处理授权，并把全文 chunks 发往该端点），再由 `FullTextKnowledgeBaseFileStore` 持久化。操作注册为 `personal-library-fulltext-index`，随卸载/目录变化取消；查询按当前 embedding mode 构建查询向量，搜索入口在查询嵌入前核对 manifest modelId，与当前嵌入模型不一致时报错并要求删除重建后再搜索。esbuild 将 transformers.js 解析到其 web 构建（`alias`）并启用 `onnxruntime-web-use-extern-wasm` conditions，wasm 二进制运行时从 CDN 拉取并缓存，插件 `main.js` 不携带 wasm 资产。设备分支选择：真实 Node 走 onnxruntime-node（device `cpu`）；Obsidian 渲染进程带 Node 集成时，factory 经 `alignElectronReleaseProbe` 检测 `process.versions.electron` 并将 release.name 对齐为 `"electron"`，使 transformers.js 与 `isNodeRuntime()` 一致走 wasm 分支。运行时诊断命令 `diagnose-fulltext-runtime` 复用同一宿主路径做两段独立探测，任一段失败不阻断另一段：pdf.js 段在 `loadPdfJs()` 后核对返回值与 `window.pdfjsLib`，有库连接时对 catalog 中第一篇带 PDF 文件的论文做真实冒烟提取；嵌入段真实加载本地模型并读取 transformers.js env 与运行时分支探针。结果以 Notice 汇总、logger 明细和可复制结果模态框呈现。
+个人文献库索引（标题与摘要）的 PDF 读取、前页文本提取与持久化均在本机完成；命令 `index-personal-library-fulltext`（界面名 `Index personal library titles and abstracts`）与 `search-personal-library-fulltext`（`Search personal library titles and abstracts…`）调用 `ArxivDailyPlugin.indexPersonalLibraryFullText` / `searchPersonalLibraryFullText`（`plugin/main.ts`），走 core 编排。索引流程：`loadPdfJs()` 就绪后由 `ObsidianPdfDocumentParser` / `ObsidianPdfTextExtractor` 仅提取前页文本、行级 typography layout（字号与基线）与文档元数据 `info.Title`，供未解析本地 PDF 的标题和摘要提取使用（已解析 arXiv 论文直接使用 catalog 的标题与摘要，不再切片或发送 PDF 正文）。`buildEmbeddingModel()` 按 `settings.embedding.mode` 选择本地共享 ONNX 会话 `createTransformersEmbeddingModel()`（transformers.js `feature-extraction`，`Xenova/multilingual-e5-small` q8，384 维；搜索、建索引和诊断复用同一模型会话并在卸载或切换为远程模式时释放）或远程 `createRemoteEmbeddingModel`（OpenAI 兼容端点，需完整配置与有效处理授权，仅将标题与摘要发往该端点），再由 `FullTextKnowledgeBaseFileStore` 与 `FullTextGenerationIndexStore` 持久化。操作注册为 `personal-library-fulltext-index`，随卸载、目录变化、撤销授权或远程嵌入配置变更取消；查询前核对 manifest `modelId`。esbuild 将 transformers.js 解析到其 web 构建并启用 `onnxruntime-web-use-extern-wasm` conditions，插件 `main.js` 不携带 wasm 资产；Obsidian 渲染进程经 `alignElectronReleaseProbe` 对齐走 wasm 分支。运行时诊断命令 `diagnose-fulltext-runtime` 独立探测 pdf.js 与本地嵌入运行时。
 
-选中文献库时，插件还会按 scope 与识别策略 identity 从 Vault index root 下独立加载可替换的 direction proposal 和研究者确认的 interest profile；缺失 proposal 表示尚无提议，缺失 profile 表示严格空 profile，一个文档损坏不会清空另一个。两者使用独立 primary/backup、原子整文档写入、语义 revision 与 CAS；确认操作按 profile-first 协调，避免在权威 profile 写入失败时先消费 proposal candidate。方向实体为 schema v3：候选可带 `clusterMembers`（paperKey + confidence），确认后的方向带必填 `clusterMembers` 与 `timeline` 事件（created/edited/members-updated/merged/removed/locked/unlocked/split，上限 64，迁移自 v2 时注入 created 事件）；confirmed direction 可锁定（可选 `lockedAt`，decoder 按存在与否接受该键，旧文档兼容加载）：锁定方向不参与自动 split/merge，但新论文仍可归入（attach）。插件内部的生成入口只接受当前有效的模型处理许可与已加载 catalog，以**聚类驱动**（`proposeClusteredPersonalLibraryDirections`，输入为知识库全文向量，KB 空时提示先运行全文索引）替代一次性 LLM 分批提取，使用独立 `LlmClient` 每簇一次有界提取调用，并在提交前复核连接、输出位置、许可和精确 catalog evidence fingerprint；目录、输出位置、有效 endpoint 或撤销许可会定向取消生成。
-
-Dashboard 行的发现来源（occurrence provenance）目前只用于展示，不再有保存动作。
+选中文献库时，插件按 scope 与识别策略 identity 从 Vault index root 下加载可替换的方向提案（`PersonalLibraryProposalStore`，**schema v6**，独立 primary/backup、原子写入、语义 revision 与 CAS）；按 **ADR 0012 / ADR 0014**，不再存在独立的 confirmed interest profile 文档、direction timeline、`lockedAt` 锁定或 split/merge 建议队列。生成入口校验有效模型处理许可与已加载 catalog 后，使用紧密聚类生成证据组并调用模型将证据组组织为 2–4 个主题与一行方向候选（或归入已有方向覆盖），在提交前复核连接、输出位置、许可和 catalog evidence fingerprint；目录、输出位置、有效 endpoint 或撤销许可会定向取消生成。接受后的方向直接写入普通 `settings.arxiv.topics`（同时保存 acceptance receipt 防止旧提案覆盖后续编辑/删除），不保留代表论文或任何库证据。
 
 设置页的 **Review directions** 和命令 `review-personal-library-directions` 打开同一个复审弹窗，展示当前提案（`PersonalLibraryDirectionProposal`）：提案由若干提议主题组成，每个主题指向已有主题或建议新主题，下含一行方向候选；候选可检查并修改方向文本、发现线索（discovery cues）与代表论文（仅作为该提案的证据，接受后不保留），也可选择放置到的主题；只有接受操作会把方向文本写入 `settings.arxiv.topics`，接受后的方向是普通方向，不再带库证据（ADR 0012 §4、ADR 0014 §4）。已有方向对本次证据组的覆盖（`coverageEvidence`）显示为“已覆盖”；方向文本被改动后需重新核对（“重新核对覆盖”按钮，走整库扫描）。候选的 `clusterMembers` 以“Cluster members N · avg. confidence X%”摘要展示，`catalogInputPapers` 中未被任何候选覆盖的论文汇总为一个计数（“No proposed direction covers N papers”），可展开清单在 **Library overview** 页签，其中论文标题打开受限范围内的本地 PDF。当文献库里有未被任何扫描计入的新论文时（`PersonalLibraryProfileSnapshot.newPaperKeys`），提案页顶部显示一句话与主按钮“更新方向建议（N 篇新论文）”，走上述新论文重扫；N≥1 即显示，而索引后的 Notice 提醒要求 N≥3；新论文重扫的提案（`accountedPaperKeys` 多于 `catalogInputPapers`）在页首另显示一句“N of the new papers are already covered by your existing directions”（N 为本次输入中出现在 `coveredPaperKeys` 的篇数，`countNewPapersCoveredByExistingDirections`，为 0 或整库扫描时不显示，工作台同步中英文显示）；当前提案仍有未审候选或草稿时先确认再替换。概览页的“不在本次分析”计数只统计这批可被扫描使用的论文，与工作台一致。弹窗按纯文本渲染模型与 catalog 内容；本地查看与复审不要求仍持有模型处理许可，生成或更新则要求当前许可。
 
-每日过滤只读取设置里的 topics：每个 topic 持有一个方向（direction）文本列表，库提议的方向被接受后就是普通方向，不保留代表论文或任何库证据，与手写方向无区别（ADR 0012 §4、ADR 0014 §4）。因此日报运行不依赖文献库状态、模型处理许可、catalog 或 proposal，也没有“eligible direction”或代表证据过期的判定；撤销许可或更换目录只影响库的索引、检索与方向提议，不改变已接受的方向。日报按触发论文的主题与方向写出发现来源（discovery provenance，见 Dashboard 一节），这是日报中唯一与库相关的投影。proposal-only review 和单篇手动详报不经过日报运行路径。
+每日过滤只读取设置里的 topics：每个 topic 持有一个方向（direction）文本列表，库提议的方向被接受后就是普通方向，不保留代表论文或任何库证据，与手写方向无区别（ADR 0012 §4、ADR 0014 §4）。因此日报运行不依赖文献库状态、模型处理许可、catalog 或 proposal，也没有“eligible direction”或代表证据过期的判定；撤销许可或更换目录只影响库的索引、检索与方向提议，不改变已接受的方向。自 `0.6.4` 起，新生成的日报平铺展示全部 5 个结构化摘要字段（`研究问题 / 方法设计 / 核心结果 / 研究价值 / 适用边界` 或英文对应标签），不再在日报 Markdown 中写出 `"Matched directions and sources"` 区块或 `topic-direction-marker`（摘要来源章节仍写入 `papers.json` 并在工作台论文概览展示；旧日报中的 `topic-direction-marker` 仍保留只读解析兼容，Dashboard 仅对旧日报遗留的 occurrence provenance 做只读展示）。每轮日报运行完成后另将候选筛选结果写入 `.index/filter-decisions/YYYY-MM-DD.json`（保留 180 天）。proposal-only review 和单篇手动总结不经过日报运行路径。
 
 日报不含“个人新颖性”：曾经的流水线阶段、日报行与 `arxiv-daily-personal-novelty` marker、Dashboard 与工作台显示均已撤回（ADR 0015 §1–2 撤回说明）。旧日报里已有的 marker 与引用行不再被任何代码解析，既不报错也不清除，按普通日报文本保留；仅 topic-direction marker 的版面定位仍把该旧 marker 计为前置行对，以保证旧日报的方向数据不丢。检查点目录中遗留的 `<date>.novelty.json` 在日报提交的清理中被尽力删除。
 
 生成路径**不**缓存单一 `ArxivPipeline`：调度与命令经 `buildPipeline()` / `buildManualFetch()` 按当前 settings 重建依赖。`HostAdapters` 仅在 onload 构建。插件设置变更经 `SettingsChangeService` 串行提交；输出目录候选会预加载新的 `StateStore` / `RunHistoryStore`，再由 Scheduler 通过一次同步 pair replacement 联合安装，调度启停与定时器更新在设置持久化和 live commit 后执行。
 
-### Node CLI
+### Node CLI 与本地阅读工作台
 
-`runCli`（`apps/cli/src/main.ts`）解析子命令；除 `init` / `update` / `help` 外读取固定路径 `config.toml`，经 `buildCliRuntime` 组装 pipeline、`SchedulerService`、`manualFetch`。CLI **不**调用 `scheduler.start()` 做 tick 循环；`run` 使用 `runForDateNow`（锁、run-state/history、`onDailyCompleted` 邮件）。
+`runCli`（`apps/cli/src/main.ts`）解析子命令；除 `init` / `update` / `help` 外读取固定路径 `config.toml`，经 `buildCliRuntime` 组装 pipeline、`SchedulerService`、`manualFetch` 与 `LibraryWorkflow`。一次性命令（如 `run`）**不**调用 `scheduler.start()` 做 tick 循环，直接走 `runForDateNow`（锁、run-state/history、`onDailyCompleted` 邮件）。
+
+`arxiv-daily ui` 启动本地浏览器阅读工作台（`apps/cli/src/workbench/`，仅监听 `127.0.0.1`）：支持无配置时的图形化首次设置、可调整宽度的日历与筛选侧栏、论文列表/概览/完整日报与论文总结 Markdown+KaTeX 阅读、阅读状态与收藏标记（共享 `papers.json`）、共享业务设置与独立外观偏好（主题和中英文界面语言，存为 `workbench-ui.json`）、个人文献库浏览/检索与方向审核，以及独立的进程内工作台定时检查（`workbench_schedule`，不与外部 cron 冲突）。生成任务通过子进程执行 CLI 流程并以 IPC 消息 `arxiv-daily/cancel` 取消。
+
+### DSH 集成插件
+
+`extensions/dsh-arxiv-daily/` 是面向 DeepSeek Harness（DSH Web 与 Desktop，Node.js `>=22.19.0`）的独立扩展包（`dsh-arxiv-daily`，在 `product-units.json` 中登记为 `dsh-research-plugin`）。它在 DSH 侧栏注册 `arxiv-daily` 入口，在本机拉起内置的 `arxiv-daily ui --frame-origin … --exit-on-stdin-close` 进程并嵌入展示，直接复用用户本机的 CLI `config.toml` 与共享 Vault；模型设置与 DSH 对话模型完全独立，打开、搜索和标记均不触发 Agent 对话。
 
 ### Email Relay Worker
 
@@ -101,9 +104,9 @@ Dashboard 行的发现来源（occurrence provenance）目前只用于展示，�
 
 ### VS Code companion
 
-`extensions/vscode-arxiv-daily/src/extension.js` 注册三个命令：打开 Reading Dashboard、运行今日流水线、按 arXiv ID 摘要。Dashboard 通过 `workspace.fs` 访问当前工作区内的 `arxiv-daily/.index/papers.json`；只有 Dashboard 和 Paper Index 编辑依赖工作区 vault 探测。
+`extensions/vscode-arxiv-daily/` 以 esbuild 打出单个 `out/extension.js`（内联 `@arxiv-daily/core` 与 `@arxiv-daily/node-runtime`，仅 `vscode` 保持外部），注册三个命令：打开 Reading Dashboard、运行今日流水线、按 arXiv ID 总结。Dashboard 在本地文件夹工作区中通过 `extensions/vscode-arxiv-daily/src/paper-index.js` 构造 `NodeStorageAdapter` 与 Core `PaperIndexStore` 访问 `arxiv-daily/.index/papers.json`，与 Obsidian 插件和 CLI 共享同一跨进程文件锁（`NodeFileLock`）、临时文件与备份保护，并通过 `store.inspect().recoveredFromBackup` 拒绝覆盖损坏或更高版本的索引（不支持虚拟工作区）。
 
-两个流水线命令不读取工作区中的 Obsidian 配置或 SecretStorage。它们从 `arxivDaily.cliPath` 取得可执行文件名或路径，并通过 VS Code `ProcessExecution` 以独立 argv 启动进程任务：今日运行传入 `run --today`，按 ID 摘要传入 `run --id <canonical-id>`。扩展在派发前注册 task/process 结束监听，等待对应 `TaskExecution` 的进程退出；退出码 `0` 才视为成功，非零退出、无进程退出的任务结束和取消均返回错误并清理监听器。
+两个流水线命令不读取工作区中的 Obsidian 配置或 SecretStorage。它们从 `arxivDaily.cliPath` 取得可执行文件名或路径，并通过 VS Code `ProcessExecution` 以独立 argv 启动进程任务：今日运行传入 `run --today`，按 ID 总结传入 `run --id <canonical-id>`。扩展在派发前注册 task/process 结束监听，等待对应 `TaskExecution` 的进程退出；退出码 `0` 才视为成功，非零退出、无进程退出的任务结束和取消均返回错误并清理监听器。
 
 ID 输入只接受现代 arXiv ID 或字面量 `arxiv.org` / `www.arxiv.org` 的 HTTP(S) abs/PDF URL；校验月份、四位/五位序号时期边界、非零序号与 `v1+` 版本后，传给 CLI 的是去掉版本号的 canonical ID。流水线运行使用 CLI TOML 中的 `vault_root` 与密钥配置，因此没有打开 workspace 时仍可执行。
 
@@ -115,13 +118,16 @@ ID 输入只接受现代 arXiv ID 或字面量 `arxiv.org` / `www.arxiv.org` 的
 packages/core          → 仅 pako（+ 自身）
 packages/node-runtime  → @arxiv-daily/core
 apps/cli               → @arxiv-daily/core, @arxiv-daily/node-runtime
-plugin                 → @arxiv-daily/core, obsidian；仅额外允许 @arxiv-daily/node-runtime/scoped-library-source；
+plugin                 → @arxiv-daily/core, obsidian；仅额外允许受限子路径：
+                         @arxiv-daily/node-runtime/{scoped-library-source,file-lock,private-storage}
+                         （桌面独占文件保护模块 plugin/node-fs-exclusive.ts 在 allowlist 中）；
                          运行时第三方依赖 @huggingface/transformers（esbuild 打包，边界脚本不扫描 node_modules）
-services/email-relay   → 独立（不在 npm workspaces）
-extensions/vscode-arxiv-daily → 独立 CommonJS 扩展（不在 npm workspaces）
+services/email-relay   → 独立服务单元（不在 npm workspaces）
+extensions/vscode-arxiv-daily → 独立扩展单元（不在 npm workspaces，构建时内联打包 core 与 node-runtime）
+extensions/dsh-arxiv-daily    → 独立扩展单元（不在 npm workspaces，构建时打包 CLI 工作台与原生模块）
 ```
 
-禁止的旧路径（如 `plugin/src/pipeline`、`plugin/src/hosts/node`）不得存在。core 不得出现 `process`/`Buffer` 或 Node builtin import；plugin 源码不得 import Node builtin。workspace 深层导入默认禁止；唯一显式例外是插件可导入 `@arxiv-daily/node-runtime/scoped-library-source`，且插件不得改用 node-runtime 根入口。插件 `main.ts` 经 Obsidian host bridge 调用该子路径完成个人文献库选择后的 scoped source 打开与 inventory；日报生成仍只使用既有 `HostAdapters`/Vault 数据路径。
+禁止的旧路径（如 `plugin/src/pipeline`、`plugin/src/hosts/node`）不得存在。core 不得出现 `process`/`Buffer` 或 Node builtin import；plugin 生产源码不得 import 未列入 allowlist 的 Node builtin。workspace 深层导入默认禁止；仅允许插件导入受限的 `@arxiv-daily/node-runtime/{scoped-library-source,file-lock,private-storage}` 子路径，且插件不得改用 node-runtime 根入口。插件 `main.ts` 经 Obsidian host bridge 调用这些子路径完成个人文献库只读访问、跨进程锁与私有存储；日报生成仍只使用既有 `HostAdapters`/Vault 数据路径。
 
 逻辑分层：
 
@@ -137,18 +143,23 @@ extensions/vscode-arxiv-daily → 独立 CommonJS 扩展（不在 npm workspaces
 
 | 入口 | 路径 | 行为 |
 | --- | --- | --- |
-| Obsidian 插件 | `plugin/main.ts` → 打包 `plugin/main.js` | 插件生命周期、命令、Dashboard、进程内调度 |
-| CLI | `apps/cli/src/main.ts` → `dist/arxiv-daily-cli.cjs`（bin `arxiv-daily`） | 子命令驱动的批处理/运维 |
+| Obsidian 插件 | `plugin/main.ts` → 打包 `plugin/main.js` | 插件生命周期、命令、Dashboard、个人文献库 UI、进程内调度 |
+| CLI 与阅读工作台 | `apps/cli/src/main.ts` → `dist/arxiv-daily-cli.cjs`（bin `arxiv-daily`） | 子命令驱动的批处理/个人文献库/运维，以及 `arxiv-daily ui` 本地浏览器阅读工作台 |
+| DSH 集成插件 | `extensions/dsh-arxiv-daily/src/host.mjs` | 在 DeepSeek Harness 侧栏中拉起并嵌入本机 `arxiv-daily ui` |
 | 兼容 Python | `arxiv_daily.py` | `node apps/cli/dist/arxiv-daily-cli.cjs …` |
 | Worker | `services/email-relay/src/index.ts` | `fetch` 路由 `/health`、`/ready`、`/v1/verify/*`、`/v1/deliver` 与受 operator bearer 保护的 `/internal/delivery-v2/cutover` |
-| VS Code companion | `extensions/vscode-arxiv-daily/src/extension.js` | 命令注册、Reading Dashboard 与 CLI 进程任务桥接 |
+| VS Code companion | `extensions/vscode-arxiv-daily/out/extension.js`（由 `src/extension.js` 打包） | 命令注册、共享 `PaperIndexStore` 的 Reading Dashboard 与 CLI 进程任务桥接 |
 
 ### CLI 命令面
 
 - `init`：交互式生成 `config.toml`（含 schedule intent 字段）
+- `status`：以 JSON 输出配置路径、主题、模型就绪状态、论文数与近期运行状态
+- `ui [--port PORT] [--no-open] [--frame-origin ORIGIN] [--exit-on-stdin-close]`：启动本地浏览器阅读工作台（`127.0.0.1`）
+- `papers [--query TEXT] [--offset N] [--limit N]`：分页查询本地论文索引 JSON
+- `library connect|status|authorize|prepare|scan|index|propose [--new]|directions|confirm|review|search|maintain --other-clients-closed|revoke`：个人文献库只读连接、授权、扫描、标题与摘要索引、检索、方向审核与索引维护
 - `update [--check] [--yes]`：CLI 自更新流程
-- `run --today | --date YYYY-MM-DD | --id ARXIV_ID [--date …]`
-- `email test|status|verify-start`
+- `run --today | --date YYYY-MM-DD | --id ARXIV_ID [--date YYYY-MM-DD]`
+- `email test [--date YYYY-MM-DD]|status|verify-start`
 - `schedule show|install|uninstall`（crontab，标记 `# arxiv-daily-managed`）
 - `data export --out PATH.zip` / `data import PATH.zip [--yes]`
 - `help`
@@ -159,13 +170,14 @@ extensions/vscode-arxiv-daily → 独立 CommonJS 扩展（不在 npm workspaces
 
 ### CLI 配置与 `PluginSettings`
 
-`loadCliConfig` 产出 `CliRuntimeConfig`：`settings: PluginSettings` + `vaultRoot` + `cacheDir` + **`scheduleIntent: CliScheduleIntent`**。与插件共享对象形状，但语义不完全等价：
+`loadCliConfig` 产出 `CliRuntimeConfig`：`settings: PluginSettings` + `vaultRoot` + `cacheDir` + **`scheduleIntent: CliScheduleIntent`** + **`workbenchSchedule`**。与插件共享对象形状，但语义不完全等价：
 
 | 区域 | 行为 |
 | --- | --- |
-| `[llm]` / `[arxiv]` / `[output]` / `[advanced]` | snake_case → camelCase 映射进 `PluginSettings`；`request_delay_ms` 下限钳制为 ≥ 3000 |
-| `detailSelection` | **恒为 balanced**，TOML 不可配 |
-| `settings.schedule` | **恒为默认且 `enabled: false`**；OS 定时只看 `scheduleIntent` |
+| `[llm]` / `[arxiv]` / `[output]` / `[advanced]` | snake_case → camelCase 映射进 `PluginSettings`；`output.max_daily_papers` 默认 20；`request_delay_ms` 下限钳制为 ≥ 3000 |
+| `[detail_selection]` | 可配 `profile`（`conservative\|balanced\|broad\|custom`）及阈值，缺省为 `balanced` |
+| `settings.schedule` / `[schedule]` / `[workbench_schedule]` | 一次性 CLI 的 `settings.schedule.enabled` 恒为 `false`，OS 定时由 `[schedule]`（`scheduleIntent`）控制；阅读工作台进程内定时独立保存在 `[workbench_schedule]` |
+| `[embedding]` | 映射 `mode`（`local\|remote`）、`provider`、`base_url`、`api_key`、`model`、`dimension` |
 | `[email]` | 映射 `to` / `mode` / `api_key` / `hosted_token` 等；**`hosted_base_url` 被忽略**，hosted 走 core 默认 `https://mail.arxiv-daily.top` |
 | 顶层 `vault_root` / `cache_dir` | CLI 专有路径；cache 默认 `vaultRoot/.cache/arxiv-daily` |
 
@@ -259,10 +271,10 @@ namespace guard 在 provider 调用前同步验证。原生资产缺失时，Lin
 
 ### Dashboard 与命令
 
-- Dashboard（`plugin/src/dashboard/view.ts`）：`PaperIndexStore`、run-state、vault 文件同步（`syncDashboardHistory` / `queryDashboard`）；日历、检索、分页、状态操作；运行入口同样走 `scheduler.runForDateNow` / force 等路径。`queryDashboard` 从已提交日报对应的 occurrence provenance 中按 report date 与规范化路径确定性选择最新一条，独立投影 manual/library/both、manual topic 与 direction；视图在标题下完整换行、纯文本展示，不依赖搜索状态，也不与 query-time `matchReasons` 混用。Dashboard 行不展示个人新颖性（已撤回，ADR 0015）。
-- 行内 "Find similar papers" 按钮（`scan-search`）打开 `SimilarPapersModal`：当论文有可查询文本（标题+摘要，空摘要回退标题）时模态框呈双页——「Library similar」页异步调用全文 KB 检索并显示查询服务返回的标题（没有 catalog/提取标题时为 paperKey）、fallback 相对文件路径或 arXiv paperKey、相似度；「Daily similar」页显示日报论文语料的词法结果。Library 页无 KB/失败时显示降级文案。
-- 搜索框单框双结果：Dashboard 搜索输入仍以词法相关性过滤日报行，同时对同一查询（≥2 字符）异步调用全文 KB 检索，在过滤区下方渲染 "Library matches" 区块，显示同一标题回退、fallback 相对文件路径或 arXiv paperKey、相似度；staleness token 丢弃过期响应，无 KB/失败降级为内联文案，不影响行过滤。
-- 命令（`plugin/src/commands.ts`）：今日运行、回看 pending、重试失败、指定日/强制日、清 run-state、手动 arXiv id 摘要、诊断等；运行前 `validateFilterConfig` / `validateLlmConfig`。全文知识库命令：`index-personal-library-fulltext`（增量索引 + indexed/reused/failed/pruned/title-refresh 统计通知）、`search-personal-library-fulltext`（`FullTextQueryModal` 查询 → 当前 embedding mode + 词法融合检索 → 前 5 名标题或 paperKey 回退、fallback 路径或 arXiv paperKey、相似度通知）与 `diagnose-fulltext-runtime`（pdf.js 与本地 transformers.js 两段运行时探测）。更新方向建议的入口是复审弹窗里的“更新方向建议”按钮（命令 `review-personal-library-directions` 打开同一弹窗）：`index-personal-library-fulltext` 完成后只做一次本地计数并在达到 3 篇时发一条提醒 Notice，不自动触发任何扫描或模型调用，计数失败只记录、不失败索引命令；新论文重扫由研究者显式发起（见上文“文献库变化提醒与新论文重扫”）。
+- Dashboard（`plugin/src/dashboard/view.ts`）：`PaperIndexStore`、run-state、vault 文件同步（`syncDashboardHistory` / `queryDashboard`）；日历、检索、分页、状态操作；运行入口同样走 `scheduler.runForDateNow` / force 等路径。对于 `0.6.4` 之前遗留带 `topic-direction-marker` 的旧日报，`queryDashboard` 仍做只读投影展示（不再提供保存动作）；自 `0.6.4` 起新日报不再写入该 marker。Dashboard 行不展示个人新颖性（已撤回，ADR 0015）。
+- 行内 "Find similar papers" 按钮（`scan-search`）打开 `SimilarPapersModal`：当论文有可查询文本（标题+摘要，空摘要回退标题）时模态框呈双页——「Library similar」页异步调用标题与摘要知识库检索并显示查询服务返回的标题（没有 catalog/提取标题时为 paperKey）、fallback 相对文件路径或 arXiv paperKey、相似度；「Daily similar」页显示日报论文语料的词法结果。未连接文献库时默认展示 Daily similar，无 KB/失败时显示降级文案。
+- 搜索框单框双结果：Dashboard 搜索输入仍以词法相关性过滤日报行，同时对同一查询（≥2 字符）异步调用标题与摘要知识库检索，在过滤区下方渲染 "Library matches" 区块，显示同一标题回退、fallback 相对文件路径或 arXiv paperKey、相似度；staleness token 丢弃过期响应，无 KB/失败降级为内联文案，不影响行过滤。
+- 命令（`plugin/src/commands.ts`）：今日运行、回看 pending、重试失败、指定日/强制日、清 run-state、手动 arXiv id 总结、诊断等；运行前 `validateFilterConfig` / `validateLlmConfig`。个人文献库命令：`review-personal-library-directions`（复审/接受候选方向及手动触发新论文重扫）、`preview-personal-library-files`、`scan-personal-library`、`reload-personal-library-catalog`、`index-personal-library-fulltext`（界面名 `Index personal library titles and abstracts`，增量索引并在未计入新论文 ≥3 篇时发提醒 Notice，不自动调用模型）、`search-personal-library-fulltext`（`Search personal library titles and abstracts…`）、`maintain-personal-library-search-index`（关闭其他客户端后回收旧搜索索引版本）与 `diagnose-fulltext-runtime`（pdf.js 与本地 transformers.js 两段运行时探测）。
 
 ## Data and State
 
@@ -285,8 +297,7 @@ namespace guard 在 provider 调用前同步验证。原生资产缺失时，Lin
 **设置持久化**
 
 
-- 插件：Obsidian `loadData`/`saveData` 存 sibling `settings` 与可选 `libraryConnection`；后者包含 canonical root、文件系统 identity、eligible extensions、处理深度及可选授权 fingerprint/time，不包含 API key。设置与文献库状态的整份持久化经同一进程内 mutation queue 串行；选择、授权或撤销保存失败时恢复内存状态。旧版嵌在 data 里的 `runState` 可迁移进 `run-state.json`。
-- 插件：Obsidian `loadData`/`saveData` 存 `PluginSettings`；旧版嵌在 data 里的 `runState` 可迁移进 `run-state.json`。启动合并设置时会校验输出目录和 IANA 时区；无效持久化值恢复默认并在 logger 初始化后记录 warning。
+- 插件：Obsidian `loadData`/`saveData` 存 `settings`（`PluginSettings`）与可选 `libraryConnection`（canonical root、文件系统 identity、eligible extensions、处理深度及可选授权 fingerprint/time，不含 API key）及提案接受回执（acceptance receipt）。设置与文献库状态的整份持久化经同一进程内 mutation queue 串行；选择、授权或撤销保存失败时恢复内存状态。旧版嵌在 data 里的 `runState` 可迁移进 `run-state.json`；启动合并设置时会校验输出目录和 IANA 时区，无效持久化值恢复默认并在 logger 初始化后记录 warning。
 - `SettingsChangeService`（`plugin/src/settings/change-service.ts`）对普通设置执行 serialized candidate transaction：克隆当前设置 → 字段及跨字段校验 → 准备候选资源 → 持久化 candidate → 原位提交 live settings → 安装 store 和 runtime effect。持久化前 live settings、调度器、logger 与输出 store 不变；live commit 失败时不安装候选资源或 effect。持久化后的 host/runtime effect 是 best effort，失败会记录但不会回滚 durable settings。
 - 输出目录切换从准备到安装完成期间持有 output transition；已有 output operation 或 scheduler run 会拒绝切换，transition 持有时也拒绝新的 operation。paper-index 状态修改和 paper-note 创建通过 `withOutputOperation` 持有 lease，避免旧 writer 跨目录切换继续写。
 - 设置页的 legacy 与 declarative renderer 共用同一 transaction service。timezone、run-window 与 schedule enabled 控件各自使用 revision/queue，旧异步结果不会覆盖后续用户意图；timezone 仅提交有效 IANA 标识。
@@ -330,7 +341,7 @@ core 的 `ScopedLibrarySource` 只暴露 `inventory` 与 `readBinary`，没有�
 
 ### 详情选择策略
 
-预设 `conservative | balanced | broad | custom`（阈值 + softLimit）。默认 balanced：`normalThreshold` 75、`exceptionalThreshold` 92、`softLimit` 3。插件可配；CLI 固定 balanced。
+预设 `conservative | balanced | broad | custom`（阈值 + softLimit）。默认 balanced：`normalThreshold` 75、`exceptionalThreshold` 92、`softLimit` 3。插件设置页与 CLI `config.toml`（`[detail_selection]`）均可配置。
 
 ### Checkpoint
 
@@ -338,15 +349,15 @@ core 的 `ScopedLibrarySource` 只暴露 `inventory` 与 `readBinary`，没有�
 
 ### 操作与取消
 
-`OperationRegistry` 跟踪 `daily-run`、`detail-summary`、`pdf-download`、`personal-library-scan`、`personal-library-direction-generation`、`personal-library-fulltext-index`；增量方向更新与全量生成共用 `personal-library-direction-generation` kind（同一授权门与撤销取消范围）。`RunCancellationService` 与 scheduler 协作。插件卸载 `cancelAll`；CLI 安装信号处理器取消活动操作。工作台启动的生成子进程由工作台通过 IPC 消息 `arxiv-daily/cancel` 取消（只发一次，不再转发第二个 SIGINT：终端 Ctrl+C 已经向整个前台进程组发过信号，而第二个信号会让子进程在写回取消状态前强退）；子进程在入口处就挂好该消息的监听，启动期间收到的取消不会丢，连按两次终端 Ctrl+C 仍是强制退出。
-插件另以 `paper-index` / `paper-note` output lease 保护跨输出目录切换；`RunCancellationService` 与 scheduler 协作。设置输出 transition 与 operation registry 双向互斥。插件卸载 `cancelAll`；CLI 安装信号处理器取消活动操作。
+`OperationRegistry` 跟踪 `daily-run`、`detail-summary`、`pdf-download`、`personal-library-scan`、`personal-library-direction-generation`、`personal-library-fulltext-index`；增量方向更新与全量生成共用 `personal-library-direction-generation` kind（同一授权门与撤销取消范围）。`RunCancellationService` 与 scheduler 协作；插件另以 `paper-index` / `paper-note` output lease 保护跨输出目录切换，设置输出 transition 与 operation registry 双向互斥。插件卸载 `cancelAll`；CLI 安装信号处理器取消活动操作。工作台启动的生成子进程由工作台通过 IPC 消息 `arxiv-daily/cancel` 取消（只发一次，不再转发第二个 SIGINT：终端 Ctrl+C 已经向整个前台进程组发过信号，而第二个信号会让子进程在写回取消状态前强退）；子进程在入口处就挂好该消息的监听，启动期间收到的取消不会丢，连按两次终端 Ctrl+C 仍是强制退出。
+
 ### Paper Index 持久化与 History Sync
 
-`PaperIndexStore`（`packages/core/src/services/paper-index.ts`）按 primary `papers.json` → `.bak` → legacy `index/papers.json` 的顺序选择首个有效文档；任一路径的真实读取错误直接失败，候选文件存在但均无法解析时也不会构造空索引。读取兼容 schema 1–4，内存归一为 schema 4，后续保存写 schema 4。
+`PaperIndexStore`（`packages/core/src/services/paper-index.ts`）按 primary `papers.json` → `.bak` → legacy `index/papers.json` 的顺序选择首个有效文档；任一路径的真实读取错误直接失败，候选文件存在但均无法解析时也不会构造空索引。读取兼容 schema 1–5，内存归一为 schema 5，后续保存写 schema 5。
 
-索引写入先生成 `.tmp`，再把已验证的旧 primary 发布为 `.bak`，最后以 `.tmp → papers.json` rename 作为新内容的提交点。primary 缺失或损坏时不会用它覆盖有效 backup；提升失败时只尝试恢复提交前已验证的 primary、backup 或 legacy 内容。`PaperIndexStore` 的领域 mutation 先进入模块级、按 primary 路径共享的 Promise 队列；宿主提供 `acquireLock` 时，再取得该索引的机器本地共享锁，覆盖完整的读取、修改、校验和保存事务，失败也释放锁。CLI 与 Obsidian 桌面文件系统共用此实现，同机独立进程的更新不会相互覆盖；不提供多机器同步目录/网络文件系统的分布式协调或 `fsync` 级掉电保证。
+索引写入先生成 `.tmp`，再把已验证的旧 primary 发布为 `.bak`，最后以 `.tmp → papers.json` rename 作为新内容的提交点。primary 缺失或损坏时不会用它覆盖有效 backup；提升失败时只尝试恢复提交前已验证的 primary、backup 或 legacy 内容。`PaperIndexStore` 的领域 mutation 先进入模块级、按 primary 路径共享的 Promise 队列；宿主提供 `acquireLock` 时，再取得该索引的机器本地共享锁，覆盖完整的读取、修改、校验和保存事务，失败也释放锁。CLI、Obsidian 桌面文件系统与 VS Code companion 共用此实现，同机独立进程的更新不会相互覆盖；不提供多机器同步目录/网络文件系统的分布式协调或 `fsync` 级掉电保证。
 
-Dashboard 历史同步（`packages/core/src/dashboard/history-sync.ts`）先扫描日报和论文笔记，再在同一索引 mutation 中重读当前状态。日报证据可补建非详情索引投影；论文详情必须由无歧义、身份一致的受管笔记证明。重复或冲突的顶层 `arxiv_id` / `arxiv` 标量会保护涉及的全部论文身份，嵌套字段、数组和正文不参与身份判断。破坏性清理还会比较扫描基线与 mutation 开始时的当前投影；扫描期间被其他操作删除或修改的详情不会被陈旧候选复活或清理。
+Dashboard 历史同步（`packages/core/src/dashboard/history-sync.ts`）先扫描日报和论文总结，再在同一索引 mutation 中重读当前状态。日报证据可补建非详情索引投影；论文详情必须由无歧义、身份一致的受管总结文件证明。重复或冲突的顶层 `arxiv_id` / `arxiv` 标量会保护涉及的全部论文身份，嵌套字段、数组和正文不参与身份判断。破坏性清理还会比较扫描基线与 mutation 开始时的当前投影；扫描期间被其他操作删除或修改的详情不会被陈旧候选复活或清理。
 
 插件 diagnostics 复用 `PaperIndexStore.inspect()` 的文档选择结果。索引解析、读取及后续笔记探测失败在可复制报告、日志、DiagnosticsModal 和 Hub 中只暴露稳定分类（如 `paper_index_invalid`、`paper_index_unavailable`），不传播底层异常 message 或 cause。
 
@@ -372,7 +383,7 @@ Paper Index 与 checkpoint 使用各自的临时文件和 rename、`writeTextAto
 - `llm`：apiKey、provider、baseUrl、model、thinkingMode、reasoningEffort
 - `arxiv`：categories、topics、timezone（默认 `Asia/Shanghai`）
 - `detailSelection`：profile 与阈值
-- `output`：dailyDir、papersDir、linkStyle（`wikilink|relative`）、summaryLanguage（`zh|en`）
+- `output`：dailyDir、papersDir、maxDailyPapers（默认 20）、linkStyle（`wikilink|relative`）、summaryLanguage（`zh|en`）
 - `schedule`：enabled、runAtLocal、runUntilLocal、tickIntervalMin（**插件进程内**）
 - `advanced`：requestDelayMs（默认 3000）、cacheExpiryDays、正文长度上限、logLevel
 - `email`：enabled、mode（`self|hosted`）、to、fromEmail/fromName、apiKey、hostedToken、hostedBaseUrl
@@ -391,9 +402,9 @@ Paper Index 与 checkpoint 使用各自的临时文件和 rename、`writeTextAto
 
 `product-units.json` 是仓库产品单元闭集清单。`scripts/check-product-units.mjs` 递归发现 `packages`、`apps`、`plugin`、`services`、`extensions` 下的 package manifest，并要求每个单元声明 manifest、唯一 lockfile、版本策略与 workflow；未分类 manifest、嵌套新单元或缺失治理文件会使检查失败。
 
-- root release group 包含根、`packages/*`、`apps/*` 与 `plugin`，共用根 `package-lock.json` 和同步版本。`scripts/release-utils.mjs` 的结构化 `packageFiles` / `manifestFiles` 同时供版本同步、版本检查和产品清单 checker 使用；checker按完整集合拒绝遗漏、重复、非 root 路径以及独立产品越界。
-- 根与 `plugin/manifest.json`：插件 id、版本、`minAppVersion` `1.4.0`、`isDesktopOnly: true`；`versions.json` / `plugin/versions.json` 映射插件版本到 Obsidian 最低版本。
-- email relay 由 `services/email-relay/package.json` 与同目录 lockfile独立定版；VS Code companion 由 `extensions/vscode-arxiv-daily/package.json` 与同目录 lockfile独立定版。二者不属于根 workspace 或根版本同步组。
+- root release group 包含根、`packages/*`、`apps/*` 与 `plugin`，共用根 `package-lock.json` 和同步版本。`scripts/release-utils.mjs` 的结构化 `packageFiles` / `manifestFiles` 同时供版本同步、版本检查和产品清单 checker 使用；checker 按完整集合拒绝遗漏、重复、非 root 路径以及独立产品越界。
+- 根与 `plugin/manifest.json`：插件 id、版本、`minAppVersion` `1.5.7`、`isDesktopOnly: true`；`versions.json` / `plugin/versions.json` 映射插件版本到 Obsidian 最低版本。
+- email relay（`services/email-relay/`）、VS Code companion（`extensions/vscode-arxiv-daily/`）与 DSH 集成插件（`extensions/dsh-arxiv-daily/`，`dsh-research-plugin`）各自维护独立 `package.json`、lockfile、版本序列与 CI 工作流，不属于根 workspace 或根版本同步组。
 
 
 ## Build, Test, Deployment, and Operations
@@ -419,7 +430,8 @@ Paper Index 与 checkpoint 使用各自的临时文件和 rename、`writeTextAto
 - CLI：`apps/cli/dist/arxiv-daily-cli.cjs`，同样内嵌原生存储；构建时复制到 `plugin/arxiv-daily-cli.cjs`，`prepack` 先 build。
 - 原生构建：`scripts/native-build.mjs` 使用本机 CMake/C++17 与 Node-API 头文件；`native-sdk.mjs` 仅从固定 Node 版本的官方源获取并验证 SDK 校验和，不安装或执行包脚本。`native-assets.mjs` 只组装目标架构、Node-API 版本、源码摘要和二进制摘要匹配的产物。源码摘要先将 CRLF 规范化为 LF；二进制摘要始终覆盖精确字节。开发构建只包含当前平台，发布环境 `ARXIV_DAILY_NATIVE_RELEASE=1` 必须具备 Linux/macOS/Windows 的 x64/arm64 六项产物，否则失败。
 - 运行时原生代码缓存：只将匹配平台的已验证字节提取到机器本地 `~/.arxiv-daily/native/<sha256>/`，不从 Vault、当前工作目录或网络发现代码。文件损坏或目录链接被拒绝，不自动覆盖可疑缓存。该缓存不是研究数据，不进入 Vault 数据导出。
-- VS Code companion：清单直接以 `src/extension.js` 为 CommonJS 入口；`build` 校验清单/命令注册，`test` 覆盖 workspace adapter、Dashboard、CLI 任务契约与 smoke，`vsix:package` 生成独立 VSIX
+- VS Code companion：使用 esbuild 将 `src/extension.js`、`@arxiv-daily/core` 与 `@arxiv-daily/node-runtime` 内联打包为 `out/extension.js`（仅 `vscode` 外部化）；`test` 覆盖内置 `PaperIndexStore`、Dashboard、CLI 任务契约与 smoke，`vsix:package` 生成独立 VSIX。
+- DSH 集成插件：`node extensions/dsh-arxiv-daily/build.mjs` 将 CLI 工作台与当前平台原生存储模块组装进独立扩展包，配套 `.github/workflows/dsh-plugin.yml` 与 `publish-dsh-plugin.yml`。
 
 - smoke 检查含 help 退出码、坏配置、pako notice、插件包不泄漏 workspace 解析符号等
 
@@ -431,8 +443,9 @@ Paper Index 与 checkpoint 使用各自的临时文件和 rename、`writeTextAto
 - **Release Obsidian plugin**（`release.yml`）：先依赖同一 run 的原生矩阵，下载并验证完整源码匹配的六项产物，再执行原有稳定 tag/SHA/发布说明校验、全量验证、三件套 attestation 和不可覆盖的 GitHub release 创建。
 - **Publish CLI to npm**（`publish-cli.yml`）：插件 release 成功后或手动指定已有 tag，按同一不可变源码重新完成原生矩阵；只消费同一 run 的资产，完整矩阵检查通过后执行既有验证与 trusted publishing。安装冒烟使用本地包、禁用安装脚本并离线执行；运行时测试还清空 PATH 并禁用 HTTP，验证不依赖用户编译器或运行时下载。
 - **Email relay verification**（`email-relay.yml`）：relay 或 hosted delivery contract、workflow、产品清单及 checker 路径变更时，使用 relay 自身 lockfile 执行 `npm ci`、moderate 级依赖审计、typecheck、tests 和 Wrangler `deploy --dry-run`；bundle 写入 runner 临时目录，不部署 Worker，也不读取生产凭据。
-- **VS Code companion verification**（`vscode-companion.yml`）：companion、CLI command contract、workflow、产品清单及 checker 路径变更时，使用 companion 自身 lockfile 执行 build、tests、smoke，并把验证用 VSIX 写入 runner 临时目录；不发布扩展。
-- 两个独立 workflow 都在 pull request 和相应路径推送到 `main` 时运行，action 固定完整 commit SHA，权限仅 `contents: read`，checkout 不持久化凭据。
+- **VS Code companion verification**（`vscode-companion.yml`）：companion、core/node-runtime、CLI command contract、workflow、产品清单及 checker 路径变更时，使用 companion 自身 lockfile 执行 build、tests、smoke，并把验证用 VSIX 写入 runner 临时目录；不发布扩展。
+- **DSH plugin verification / publish**（`dsh-plugin.yml`、`publish-dsh-plugin.yml`）：DSH 扩展及所依赖的 CLI/core/node-runtime/native 路径变更时执行构建与测试验证；按独立版本标签发布 `dsh-arxiv-daily` 到 npm。
+- 各独立 workflow 均在 pull request 和相应路径推送到 `main` 时运行，action 固定完整 commit SHA，权限仅 `contents: read`，checkout 不持久化凭据。
 
 
 ### 验证面

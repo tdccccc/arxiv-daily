@@ -193,4 +193,11 @@ describe("topicTagFromName", () => {
 
     expect(`${tag}-99999999`.length).toBeLessThanOrEqual(TOPIC_TAG_MAX_LENGTH);
   });
+
+  it("avoids generating the reserved 'skip' tag", () => {
+    expect(topicTagFromName("Skip")).toBe("skip-topic");
+    expect(topicTagFromName("SKIP")).toBe("skip-topic");
+    expect(topicTagFromName("  skip! ")).toBe("skip-topic");
+    expect(topicTagFromName("Skip Connections")).toBe("skip-connections");
+  });
 });

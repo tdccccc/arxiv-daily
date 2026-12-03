@@ -82,4 +82,89 @@ describe("shared PDF.js parser", () => {
     const result = await parserWithEmptyInfoTitle().parse(bytes);
     expect(result.metadata?.title).toHaveLength(50_000);
   });
+
+  it("rejoins line-wrap hyphenation only on same-font word wraps and preserves same-line hyphens and font boundaries", async () => {
+    const getDocument = vi.fn<PdfJsLib["getDocument"]>(() => ({
+      promise: Promise.resolve({
+        numPages: 1,
+        getPage: async () => ({
+          getTextContent: async () => ({
+            items: [
+              // Large heading ending with hyphen followed by smaller body text: must NOT merge.
+              { str: "High-", hasEOL: true, transform: [1, 0, 0, 16, 0, 700] },
+              // Body word-wrap hyphenation across same font: strips `-` ("inter-" + "pret" -> "interpret").
+              { str: "level inter-", hasEOL: true, transform: [1, 0, 0, 10, 0, 660] },
+              { str: "pret results for self-", hasEOL: false, transform: [1, 0, 0, 10, 0, 648] },
+              // Same-line compound hyphen: keeps `-` verbatim ("self-attention").
+              { str: "attention", hasEOL: true, transform: [1, 0, 0, 10, 0, 648] },
+            ],
+          }),
+          view: [0, 0, 612, 792] as const,
+        }),
+        getMetadata: async () => ({ info: {} }),
+      }),
+      destroy: vi.fn(async () => {}),
+    }));
+    const parser = new PdfJsDocumentParser({ getDocument }, { provenance: { id: "node-pdfjs", version: "1" } });
+    const result = await parser.parse(new Uint8Array([1]));
+    const page = result.blocks[0]!;
+    expect(page.text).toBe("High-\nlevel interpret results for self-attention");
+    expect(page.layout).toHaveLength(2);
+    expect(page.layout![0]!.fontSize).toBe(16);
+    expect(page.layout![1]!.fontSize).toBe(10);
+  });
+
+  it("incorporates non-zero page view[1] origin in topFraction", async () => {
+    const getDocument = vi.fn<PdfJsLib["getDocument"]>(() => ({
+      promise: Promise.resolve({
+        numPages: 1,
+        getPage: async () => ({
+          getTextContent: async () => ({
+            items: [{ str: "Offset Origin Title", transform: [1, 0, 0, 16, 0, 920] }],
+          }),
+          view: [0, 200, 612, 992] as const,
+        }),
+        getMetadata: async () => ({ info: {} }),
+      }),
+      destroy: vi.fn(async () => {}),
+    }));
+    const parser = new PdfJsDocumentParser({ getDocument }, { provenance: { id: "node-pdfjs", version: "1" } });
+    const result = await parser.parse(new Uint8Array([1]));
+    expect(result.blocks[0]!.layout![0]!.topFraction).toBeCloseTo((992 - 920) / 792, 5);
+  });
+
+  it("reads tail Info /Title, balanced unescaped parentheses, and escaped \\\\n in rawInfoTitle", async () => {
+    const padding = " ".repeat(600 * 1024);
+    const bytes = new TextEncoder().encode(
+      `%PDF-1.7\n${padding}\n2 0 obj\n<< /Title (Attention (Transformer) Models in C:\\\\new) >>\nendobj\n%%EOF\n`,
+    );
+    const result = await parserWithEmptyInfoTitle().parse(bytes);
+    expect(result.metadata?.title).toBe("Attention (Transformer) Models in C:\\new");
+  });
+
+  it("aborts cleanly when doc.getMetadata hangs after abort", async () => {
+    const metadataStarted = vi.fn();
+    const destroy = vi.fn(async () => {});
+    const getDocument = vi.fn<PdfJsLib["getDocument"]>(() => ({
+      promise: Promise.resolve({
+        numPages: 1,
+        getPage: async () => ({
+          getTextContent: async () => ({ items: [{ str: "Page text" }] }),
+        }),
+        getMetadata: () => {
+          metadataStarted();
+          return new Promise(() => {});
+        },
+      }),
+      destroy,
+    }));
+    const parser = new PdfJsDocumentParser({ getDocument }, { provenance: { id: "node-pdfjs", version: "1" } });
+    const controller = new AbortController();
+    const pending = parser.parse(new Uint8Array([1]), { signal: controller.signal });
+    const rejected = expect(pending).rejects.toMatchObject({ name: "AbortError", message: "stop metadata" });
+    await vi.waitFor(() => expect(metadataStarted).toHaveBeenCalledOnce());
+    controller.abort("stop metadata");
+    await rejected;
+    expect(destroy).toHaveBeenCalled();
+  });
 });

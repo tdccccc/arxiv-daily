@@ -85,7 +85,7 @@ describe("getSetupStatus", () => {
     expect(status.reasons).toEqual([]);
   });
 
-  it("keeps the guide until a first report completes", () => {
+  it("completes setup as soon as configuration is ready and a first report completes", () => {
     const settings = makeSettings({
       llm: { apiKey: "sk-test" },
       arxiv: {
@@ -114,10 +114,11 @@ describe("getSetupStatus", () => {
     expect(shouldRenderSetupGuide(beforeFirstReport, false)).toBe(true);
     expect(afterFirstReport.firstReportComplete).toBe(true);
     expect(afterFirstReport.latestCompletedReportDate).toBe("2026-07-15");
-    expect(shouldRenderSetupGuide(afterFirstReport, false)).toBe(true);
+    expect(afterFirstReport.scheduleEnabled).toBe(false);
+    expect(shouldRenderSetupGuide(afterFirstReport, false)).toBe(false);
   });
 
-  it("keeps the guide until daily runs are turned on", () => {
+  it("treats automatic scheduling as optional for setup completion", () => {
     const topics = [{ directions: [{ id: "fixture-direction", text: "Neutron stars and black holes", origin: "manual" as const }],
       id: "topic",
       name: "Compact objects",
@@ -128,11 +129,19 @@ describe("getSetupStatus", () => {
     const runState = {
       "2026-07-15": { status: "completed" as const, lastAttempt: 1, attempts: 1 },
     };
-    const paused = getSetupStatus(
+    const pausedWithReport = getSetupStatus(
       makeSettings({ llm: { apiKey: "sk-test" }, arxiv: { topics } }),
       runState,
     );
-    const running = getSetupStatus(
+    const runningWithoutReport = getSetupStatus(
+      makeSettings({
+        llm: { apiKey: "sk-test" },
+        arxiv: { topics },
+        schedule: { enabled: true },
+      }),
+      {},
+    );
+    const runningWithReport = getSetupStatus(
       makeSettings({
         llm: { apiKey: "sk-test" },
         arxiv: { topics },
@@ -141,10 +150,12 @@ describe("getSetupStatus", () => {
       runState,
     );
 
-    expect(paused.scheduleEnabled).toBe(false);
-    expect(shouldRenderSetupGuide(paused, false)).toBe(true);
-    expect(running.scheduleEnabled).toBe(true);
-    expect(shouldRenderSetupGuide(running, false)).toBe(false);
+    expect(pausedWithReport.scheduleEnabled).toBe(false);
+    expect(shouldRenderSetupGuide(pausedWithReport, false)).toBe(false);
+    expect(runningWithoutReport.scheduleEnabled).toBe(true);
+    expect(shouldRenderSetupGuide(runningWithoutReport, false)).toBe(true);
+    expect(runningWithReport.scheduleEnabled).toBe(true);
+    expect(shouldRenderSetupGuide(runningWithReport, false)).toBe(false);
   });
 
   it("keeps the guide hidden when configuration becomes invalid after completion", () => {
@@ -256,11 +267,24 @@ describe("setup guide completion marker", () => {
     expect(settings.onboarding.guideCompleted).toBe(true);
   });
 
-  it("leaves the marker unset while any milestone is still incomplete", () => {
+  it("sets the marker even when automatic scheduling remains disabled", () => {
     const settings = makeSettings({ llm: { apiKey: "sk-test" }, arxiv: { topics } });
     const status = getSetupStatus(settings, runState);
 
     expect(status.scheduleEnabled).toBe(false);
+    expect(markSetupGuideCompleteIfDone(settings, status)).toBe(true);
+    expect(settings.onboarding.guideCompleted).toBe(true);
+  });
+
+  it("leaves the marker unset while required milestones are still incomplete", () => {
+    const settings = makeSettings({
+      llm: { apiKey: "sk-test" },
+      arxiv: { topics },
+      schedule: { enabled: true },
+    });
+    const status = getSetupStatus(settings, {});
+
+    expect(status.firstReportComplete).toBe(false);
     expect(markSetupGuideCompleteIfDone(settings, status)).toBe(false);
     expect(settings.onboarding.guideCompleted).toBe(false);
   });

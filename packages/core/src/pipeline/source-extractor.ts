@@ -255,13 +255,14 @@ function expandLatexInputs(
   budget: { chars: number; expansions: number },
 ): string {
   if (depth > 12 || seen.has(currentPath)) return text;
-  budget.chars += text.length;
+  const uncommented = stripLatexComments(text);
+  budget.chars += uncommented.length;
   if (budget.chars > SOURCE_EXTRACTION_LIMITS.maxExpandedChars) {
     throw new SourceBudgetExceededError("\\input expansion size");
   }
   seen.add(currentPath);
   const dir = parentDir(currentPath);
-  const expanded = text.replace(
+  const expanded = uncommented.replace(
     /\\(?:input|include)\s{0,128}\{([^{}]{1,1024})\}/g,
     (_match, raw) => {
       const target = resolveInputPath(dir, String(raw), files);

@@ -231,5 +231,66 @@ The \textbf{confidence} is 95\% and the measured cost is \$5. We tested \emph{se
       const result = extractLatexSource(toArrayBuffer(archive), opts);
       expect(result.fullSections).toContain("sufficiently long introduction");
     });
+
+    it("does not expand commented-out \\input or \\include files", () => {
+      const archive = gzipSync(tarBuffer({
+        "paper/main.tex": String.raw`
+\documentclass{article}
+\begin{document}
+\section{Introduction}
+We achieve 95\% accuracy. \input{sections/real_method}
+% \input{sections/old_draft}
+Active sentence before comment. % \include{sections/old_appendix}
+\end{document}
+`,
+        "paper/sections/real_method.tex": String.raw`
+\section{Method}
+The real method section describes the actual pipeline, dataset split, and evaluation protocol in sufficient detail.
+% \input{sections/nested_draft}
+`,
+        "paper/sections/old_draft.tex": [
+          "First commented line of old draft.",
+          "\\section{Deprecated Draft}",
+          "Lines two and onward from a commented-out draft file must never leak into the extracted paper sections.",
+        ].join("\n"),
+        "paper/sections/old_appendix.tex": [
+          "First line of old appendix.",
+          "\\section{Deprecated Appendix}",
+          "Lines two and onward from a commented-out include file must never leak into extracted context.",
+        ].join("\n"),
+        "paper/sections/nested_draft.tex": [
+          "First line of nested draft.",
+          "\\section{Nested Draft}",
+          "Nested commented draft lines must never appear in extracted sections either.",
+        ].join("\n"),
+      }));
+
+      const result = extractLatexSource(toArrayBuffer(archive), opts);
+      const full = result.fullSections ?? "";
+      expect(full).toContain("## Method");
+      expect(full).toContain("actual pipeline, dataset split, and evaluation protocol");
+      expect(full).not.toContain("Deprecated Draft");
+      expect(full).not.toContain("never leak into the extracted paper sections");
+      expect(full).not.toContain("Deprecated Appendix");
+      expect(full).not.toContain("Nested Draft");
+    });
+
+    it("does not count commented-out huge \\input files against cleanup budgets", () => {
+      const archive = gzipSync(tarBuffer({
+        "main.tex": String.raw`
+\documentclass{article}
+\begin{document}
+% \input{huge_draft}
+\section{Results}
+We report a concise, well-validated experimental result with clear uncertainty intervals and baseline comparisons.
+\end{document}
+`,
+        "huge_draft.tex": "line1\n" + "draft filler ".repeat(120_000),
+      }));
+
+      const result = extractLatexSource(toArrayBuffer(archive), opts);
+      expect(result.fullSections).toContain("## Results");
+      expect(result.fullSections).not.toContain("draft filler");
+    });
   });
 });

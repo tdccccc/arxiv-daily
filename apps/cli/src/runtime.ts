@@ -28,9 +28,11 @@ import {
 } from "@arxiv-daily/core";
 import {
   deliverDailyEmailIfEnabled,
+  describeTitleOnlyCandidates,
   resolveResendApiKey,
 } from "@arxiv-daily/core";
 import type { CliRuntimeConfig } from "./config";
+import type { CliRunEvent } from "./main-types";
 
 export interface CliRuntime {
   host: HostAdapters;
@@ -53,6 +55,7 @@ export interface CliRuntime {
 export interface BuildCliRuntimeOptions {
   host?: HostAdapters;
   logger?: Logger;
+  onRunResult?: (event: CliRunEvent) => void;
 }
 
 export async function buildCliRuntime(
@@ -205,7 +208,19 @@ export async function buildCliRuntime(
     getSettings: () => config.settings,
     store: stateStore,
     lock: new RunLock(() => host.storage.acquireLock?.(DAILY_RUN_LOCK_KEY)),
-    runForDate: (date, signal, options) => pipeline.runForDate(date, signal, options),
+    runForDate: async (date, signal, options) => {
+      const result = await pipeline.runForDate(date, signal, options);
+      opts.onRunResult?.({
+        date,
+        kind: result.kind,
+        ...("outcome" in result ? { outcome: result.outcome } : {}),
+        ...(result.kind === "completed" ? { papersWritten: result.papersWritten } : {}),
+        ...(result.kind === "completed" && describeTitleOnlyCandidates(result.titleOnlyCandidates) !== ""
+          ? { titleOnlyCandidates: result.titleOnlyCandidates }
+          : {}),
+      });
+      return result;
+    },
     logger,
     progress: host.progress,
     cancellation: new RunCancellationService(operations),

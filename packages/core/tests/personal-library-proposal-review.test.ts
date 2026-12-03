@@ -352,6 +352,54 @@ describe("moving one proposed direction", () => {
     expect(original.topics).toHaveLength(1);
     expect(original.topics[0]!.directions).toHaveLength(12);
   });
+
+  it("merges repeated moves into the same existing targetTopicId without creating duplicates or exceeding the 12-topic cap", () => {
+    const original = proposal(["candidate.1", "candidate.2", "candidate.3"]);
+    const firstMove = movePersonalLibraryDirectionCandidate({
+      proposal: frozen(original),
+      candidateId: "candidate.1",
+      targetTopicId: "settings.destination",
+      suggestedName: "Destination topic",
+      topicId: "topic.dest",
+    });
+    const secondMove = movePersonalLibraryDirectionCandidate({
+      proposal: frozen(firstMove),
+      candidateId: "candidate.2",
+      targetTopicId: "settings.destination",
+      suggestedName: "Destination topic",
+      topicId: "topic.unused",
+    });
+    const destTopics = secondMove.topics.filter((topic) => topic.targetTopicId === "settings.destination");
+    expect(destTopics).toHaveLength(1);
+    expect(destTopics[0]!.id).toBe("topic.dest");
+    expect(destTopics[0]!.directions.map(({ id }) => id)).toEqual(["candidate.1", "candidate.2"]);
+    expect(decodePersonalLibraryDirectionProposal(secondMove)).toEqual(secondMove);
+
+    // With 12 total candidates across 11 topics (10 single-direction topics + 1 two-direction topic),
+    // moving a direction into an existing targetTopicId merges into that topic instead of creating a
+    // duplicate topic entry.
+    const nearCap = proposal(["candidate.00"]);
+    nearCap.topics = Array.from({ length: 11 }, (_, index) => ({
+      id: `topic.${String(index).padStart(2, "0")}`,
+      suggestedName: `Topic ${index}`,
+      ...(index === 0 ? { targetTopicId: "settings.existing" } : {}),
+      directions: index === 1
+        ? [candidate("candidate.01a", "arxiv:2608.00001"), candidate("candidate.01b", "arxiv:2608.00002")]
+        : [candidate(`candidate.${String(index).padStart(2, "0")}`, "arxiv:2608.00001")],
+    }));
+    const merged = movePersonalLibraryDirectionCandidate({
+      proposal: frozen(nearCap),
+      candidateId: "candidate.01a",
+      targetTopicId: "settings.existing",
+      suggestedName: "Topic 0",
+      topicId: "topic.unused-duplicate",
+    });
+    expect(merged.topics).toHaveLength(11);
+    expect(merged.topics.filter((topic) => topic.targetTopicId === "settings.existing")).toHaveLength(1);
+    expect(merged.topics.find((topic) => topic.targetTopicId === "settings.existing")!.directions.map(({ id }) => id))
+      .toEqual(["candidate.00", "candidate.01a"]);
+    expect(decodePersonalLibraryDirectionProposal(merged)).toEqual(merged);
+  });
 });
 
 describe("accounted papers survive every review transaction", () => {

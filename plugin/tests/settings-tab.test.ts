@@ -1469,3 +1469,32 @@ describe("legacy timezone row", () => {
     expect(input.value).toBe("");
   });
 });
+
+describe("legacy output directory collision validation and invalid input styles", () => {
+  it("flags sibling path collisions immediately on input in legacy display()", () => {
+    const { tab, settings } = makeLegacySettingsTab(async () => {});
+    settings.output.dailyDir = "arxiv-daily/daily";
+    settings.output.papersDir = "arxiv-daily/papers";
+
+    const rows = renderLegacySettings(tab);
+    const dailyInput = rows.get("Daily reports folder")!.controlEl.querySelector<HTMLInputElement>("input")!;
+    const papersInput = rows.get("Paper notes folder")!.controlEl.querySelector<HTMLInputElement>("input")!;
+
+    dailyInput.value = "arxiv-daily/papers";
+    dailyInput.dispatchEvent(new Event("input"));
+    expect(dailyInput.classList.contains("is-invalid")).toBe(true);
+    expect(dailyInput.validationMessage).not.toBe("");
+
+    papersInput.value = "arxiv-daily/daily";
+    papersInput.dispatchEvent(new Event("input"));
+    expect(papersInput.classList.contains("is-invalid")).toBe(true);
+    expect(papersInput.validationMessage).not.toBe("");
+  });
+
+  it("styles .is-invalid inputs visibly under .arxiv-daily-settings without !important or :has()", () => {
+    const css = readFileSync(resolve(process.cwd(), "styles.css"), "utf-8");
+    expect(css).toContain(".arxiv-daily-settings input.is-invalid");
+    expect(css).not.toContain("!important");
+    expect(css).not.toContain(":has(");
+  });
+});

@@ -84,8 +84,12 @@ describe("the documentation of the Obsidian plugin", () => {
       });
 
       it("does not list settings the page does not have", () => {
-        expect(text).not.toMatch(/Request delay|cache retention|section\/char limits|lookback days \(/i);
-        expect(text).not.toMatch(/请求延迟|缓存保留|分段\/字符上限|回溯天数/);
+        expect(text).not.toMatch(/Request delay|cache retention|section\/char limits|lookback days \(|Better PDF parser/i);
+        expect(text).not.toMatch(/请求延迟|缓存保留|分段\/字符上限|回溯天数|更好的 PDF 解析器/);
+      });
+
+      it("uses 论文总结 instead of forbidden 论文笔记 in Chinese user docs", () => {
+        expect(text).not.toContain("论文笔记");
       });
     });
   }

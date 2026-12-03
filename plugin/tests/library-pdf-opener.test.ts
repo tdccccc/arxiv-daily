@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { TFile } from "obsidian";
 import {
   openLibraryPdfAtPage,
   resolveLibraryPdfOpenTarget,
@@ -63,6 +64,53 @@ describe("resolveLibraryPdfOpenTarget", () => {
     });
   });
 
+  it("preserves Windows drive root C:\\ for case-insensitive vault matching and avoids double slashes", () => {
+    expect(resolveLibraryPdfOpenTarget({
+      canonicalRoot: "C:\\",
+      logicalPath: "papers/evidence.pdf",
+      vaultRoot: "c:\\",
+    })).toEqual({ kind: "vault", path: "papers/evidence.pdf" });
+    expect(resolveLibraryPdfOpenTarget({
+      canonicalRoot: "C:\\",
+      logicalPath: "papers/evidence.pdf",
+      vaultRoot: "D:\\Vault",
+    })).toEqual({ kind: "external", url: "file:///C:/papers/evidence.pdf" });
+  });
+
+  it("keeps %3A encoded in non-drive segments while unescaping only the Windows drive letter", () => {
+    expect(resolveLibraryPdfOpenTarget({
+      canonicalRoot: "/private/library",
+      logicalPath: "papers/Attention: All You Need.pdf",
+      vaultRoot: "/vault",
+    })).toEqual({
+      kind: "external",
+      url: "file:///private/library/papers/Attention%3A%20All%20You%20Need.pdf",
+    });
+    expect(resolveLibraryPdfOpenTarget({
+      canonicalRoot: "C:\\private\\library",
+      logicalPath: "papers/Attention: All You Need.pdf",
+      vaultRoot: "C:\\Vault",
+    })).toEqual({
+      kind: "external",
+      url: "file:///C:/private/library/papers/Attention%3A%20All%20You%20Need.pdf",
+    });
+  });
+
+  it("preserves exact vault filePath and encoded fallbackUrl when a vault PDF filename contains #", () => {
+    expect(resolveLibraryPdfOpenTarget({
+      canonicalRoot: "/vault/library",
+      logicalPath: "papers/Notes #1.pdf",
+      page: 4,
+      vaultRoot: "/vault",
+    })).toEqual({
+      kind: "vault",
+      path: "library/papers/Notes #1.pdf#page=4",
+      filePath: "library/papers/Notes #1.pdf",
+      page: 4,
+      fallbackUrl: "file:///vault/library/papers/Notes%20%231.pdf#page=4",
+    });
+  });
+
   it.each(["", "../outside.pdf", "/absolute.pdf", "nested\\windows.pdf", "C:/drive.pdf"])(
     "rejects unsafe selected-library path %s",
     (logicalPath) => {
@@ -89,5 +137,50 @@ describe("openLibraryPdfAtPage", () => {
     expect(result).toBe("file-fallback");
     expect(openLinkText).toHaveBeenNthCalledWith(1, "library/papers/evidence.pdf#page=7", "", false);
     expect(openLinkText).toHaveBeenNthCalledWith(2, "library/papers/evidence.pdf", "", false);
+  });
+
+  it("opens vault PDFs whose filenames contain # via TFile leaf API instead of openLinkText", async () => {
+    const fakeFile = new TFile("library/papers/Notes #1.pdf");
+    const openFile = vi.fn().mockResolvedValueOnce(undefined);
+    const openLinkText = vi.fn();
+    const target = resolveLibraryPdfOpenTarget({
+      canonicalRoot: "/vault/library",
+      logicalPath: "papers/Notes #1.pdf",
+      page: 5,
+      vaultRoot: "/vault",
+    });
+
+    const result = await openLibraryPdfAtPage({
+      target,
+      app: {
+        vault: { getAbstractFileByPath: vi.fn((path: string) => (path === fakeFile.path ? fakeFile : null)) },
+        workspace: { openLinkText, getLeaf: vi.fn(() => ({ openFile })) },
+      } as any,
+    });
+
+    expect(result).toBe("page-targeted");
+    expect(openLinkText).not.toHaveBeenCalled();
+    expect(openFile).toHaveBeenCalledWith(fakeFile, { eState: { subpath: "#page=5" } });
+  });
+
+  it("falls back to window.open when window.activeWindow is undefined on external PDFs", async () => {
+    const win = window as Window & { activeWindow?: Window };
+    const prevActive = win.activeWindow;
+    const prevOpen = window.open;
+    const openSpy = vi.fn();
+    try {
+      delete win.activeWindow;
+      window.open = openSpy as any;
+      const result = await openLibraryPdfAtPage({
+        target: { kind: "external", url: "file:///private/library/paper.pdf#page=2" },
+        app: { workspace: { openLinkText: vi.fn() } } as any,
+      });
+      expect(result).toBe("page-targeted");
+      expect(openSpy).toHaveBeenCalledWith("file:///private/library/paper.pdf#page=2", "_blank", "noopener");
+    } finally {
+      if (prevActive === undefined) delete win.activeWindow;
+      else win.activeWindow = prevActive;
+      window.open = prevOpen;
+    }
   });
 });

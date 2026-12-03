@@ -40,16 +40,44 @@ export function remoteEmbeddingModelId(model: string, dimension: number): string
   return `remote:${model}:${dimension}`;
 }
 
+/**
+ * Append `/embeddings` to an OpenAI-compatible base URL while preserving any
+ * query string (e.g. Azure OpenAI `?api-version=...`) and trimming trailing
+ * slashes from the pathname.
+ */
+export function buildEmbeddingsUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const cleanPath = trimTrailingSlashes(parsed.pathname);
+    parsed.pathname = cleanPath.endsWith("/embeddings") ? cleanPath : `${cleanPath}/embeddings`;
+    return parsed.toString();
+  } catch {
+    const queryIndex = trimmed.indexOf("?");
+    const hashIndex = trimmed.indexOf("#");
+    const splitAt = queryIndex >= 0 && hashIndex >= 0
+      ? Math.min(queryIndex, hashIndex)
+      : Math.max(queryIndex, hashIndex);
+    const head = splitAt >= 0 ? trimmed.slice(0, splitAt) : trimmed;
+    const suffix = splitAt >= 0 ? trimmed.slice(splitAt) : "";
+    const cleanHead = trimTrailingSlashes(head);
+    if (!cleanHead) return "";
+    const withPath = cleanHead.endsWith("/embeddings") ? cleanHead : `${cleanHead}/embeddings`;
+    return `${withPath}${suffix}`;
+  }
+}
+
 export function createRemoteEmbeddingModel(
   options: RemoteEmbeddingModelOptions,
 ): EmbeddingModel {
-  const baseUrl = trimTrailingSlashes(options.baseUrl);
+  const endpointUrl = buildEmbeddingsUrl(options.baseUrl);
   const apiKey = options.apiKey;
   const model = options.model;
   const dimension = options.dimension;
   const batchSize = options.batchSize ?? 64;
   const timeoutMs = options.timeoutMs ?? 60_000;
-  if (!baseUrl || !apiKey || !model) {
+  if (!endpointUrl || !apiKey || !model) {
     throw new Error("Remote embedding requires an endpoint base URL, API key, and model");
   }
   if (!Number.isInteger(dimension) || dimension <= 0) {
@@ -63,7 +91,7 @@ export function createRemoteEmbeddingModel(
     signal?: AbortSignal,
   ): Promise<Float32Array[]> {
     const response = await options.http.request({
-      url: `${baseUrl}/embeddings`,
+      url: endpointUrl,
       method: "POST",
       headers: {
         "Authorization": `Bearer ${apiKey}`,
@@ -97,7 +125,22 @@ export function createRemoteEmbeddingModel(
             `expected ${dimension}; the knowledge base dimension and the remote model must agree`,
         );
       }
-      return Float32Array.from(item.embedding as number[]);
+      const vector = new Float32Array(dimension);
+      for (let coord = 0; coord < dimension; coord += 1) {
+        const raw = item.embedding[coord];
+        if (typeof raw !== "number" || !Number.isFinite(raw)) {
+          throw new Error(
+            `Remote embedding model ${model} returned an invalid non-finite coordinate at item ${index}, index ${coord}`,
+          );
+        }
+        vector[coord] = raw;
+        if (!Number.isFinite(vector[coord]!)) {
+          throw new Error(
+            `Remote embedding model ${model} returned a coordinate overflowing float32 at item ${index}, index ${coord}`,
+          );
+        }
+      }
+      return vector;
     });
   }
 

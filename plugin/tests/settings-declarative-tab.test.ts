@@ -22,6 +22,7 @@ import {
 import {
   renderApiKeyRow,
   renderCategoryRow,
+  renderDailyPaperLimitRow,
   renderEmailApiKeyRow,
   renderEmailModeRow,
   renderEmailSenderRow,
@@ -34,6 +35,7 @@ import {
   renderLibraryDirectionsRow,
   renderLlmBaseUrlRow,
   renderModelRow,
+  renderOutputDirectoryRow,
   renderReasoningEffortRow,
   renderRunWindowRow,
   renderLibraryGuideRow,
@@ -2912,9 +2914,10 @@ describe("declarative setup guide actions", () => {
     tab.containerEl.remove();
   });
 
-  it("turns on daily runs from the last step", async () => {
+  it("completes onboarding after the first report even with scheduling left off, while still allowing optional schedule enable", async () => {
     const { tab, plugin, settings } = makeTab();
     settings.llm.apiKey = "sk-test";
+    settings.schedule.enabled = false;
     plugin.stateStore.snapshot = () => ({ "2026-10-01": { status: "completed", attempts: 1, lastAttempt: 1 } });
     settings.arxiv.topics.push({ directions: [{ id: "fixture-direction", text: "Galaxy evolution", origin: "manual" as const }],
       id: "t1",
@@ -2926,7 +2929,9 @@ describe("declarative setup guide actions", () => {
     vi.spyOn(tab, "refreshSettings").mockImplementation(() => {});
     document.body.appendChild(tab.containerEl);
     renderSetupGuideRow(tab, new Setting(tab.containerEl));
-    expect(tab.containerEl.textContent).toMatch(/4 of 5 complete/);
+
+    expect(tab.containerEl.textContent).toContain("Setup complete");
+    expect(settings.onboarding.guideCompleted).toBe(true);
 
     clickGuideButton(tab, "Turn on daily reports");
 
@@ -4190,5 +4195,137 @@ describe("queued embedding secret drafts", () => {
     await vi.waitFor(() => expect(settings.embedding.apiKey).toBe("original-secret"));
     expect(input.value).toBe("original-secret");
     expect(saveSettings.mock.calls[1]![0]?.embedding.apiKey).toBe("original-secret");
+  });
+});
+
+describe("Sprint 2 settings IME, hide cleanup, and validation reporting", () => {
+  function imeEnterEvents(): KeyboardEvent[] {
+    const composing = new KeyboardEvent("keydown", {
+      key: "Enter",
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    const keyCode229 = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(keyCode229, "keyCode", { value: 229 });
+    return [composing, keyCode229];
+  }
+
+  it("ignores IME composition Enter on direction textarea, timezone, tick interval, and sensitive inputs", () => {
+    const { tab, settings, saveSettings } = makeTab();
+    settings.arxiv.topics.push({
+      id: "t1",
+      name: "NLP",
+      tag: "nlp",
+      description: "",
+      directions: [{ id: "d1", text: "LLM reasoning", origin: "manual" }],
+      detail: false,
+    });
+
+    // 1. Topic direction textarea
+    const topicSetting = renderSetting();
+    tab.renderTopicRow(topicSetting as never, 0);
+    const dirTextarea = topicSetting.settingEl.querySelector<HTMLTextAreaElement>(
+      "textarea.arxiv-daily-settings__topic-direction-input",
+    )!;
+    const blurSpy = vi.spyOn(dirTextarea, "blur");
+    for (const evt of imeEnterEvents()) {
+      dirTextarea.dispatchEvent(evt);
+      expect(evt.defaultPrevented).toBe(false);
+    }
+    expect(blurSpy).not.toHaveBeenCalled();
+
+    // 2. Timezone custom draft input
+    const tzSetting = renderSetting();
+    renderTimezoneRow(tab, tzSetting as never);
+    const tzInput = tzSetting.controlEl.querySelector<HTMLInputElement>("input")!;
+    tzInput.value = "Europe/Berlin";
+    for (const evt of imeEnterEvents()) {
+      tzInput.dispatchEvent(evt);
+      expect(evt.defaultPrevented).toBe(false);
+    }
+
+    // 3. Tick interval input
+    const tickSetting = renderSetting();
+    renderTickIntervalRow(tab, tickSetting as never);
+    const tickInput = tickSetting.controlEl.querySelector<HTMLInputElement>("input")!;
+    tickInput.value = "45";
+    for (const evt of imeEnterEvents()) {
+      tickInput.dispatchEvent(evt);
+      expect(evt.defaultPrevented).toBe(false);
+    }
+
+    // 4. Sensitive API key input
+    const keySetting = renderSetting();
+    renderApiKeyRow(tab, keySetting as never);
+    const keyInput = keySetting.controlEl.querySelector<HTMLInputElement>("input")!;
+    keyInput.value = "sk-new-secret";
+    for (const evt of imeEnterEvents()) {
+      keyInput.dispatchEvent(evt);
+      expect(evt.defaultPrevented).toBe(false);
+    }
+
+    expect(saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("closes modelInputSuggest and clears draftSaveHandles on hide()", async () => {
+    const { tab } = makeTab();
+    const close = vi.fn();
+    tab.setModelInputSuggest({ close } as never);
+    const saveDraft = vi.fn(async () => {});
+    tab.registerDraftSave("llm.apiKey", saveDraft);
+
+    expect(tab.getModelInputSuggest()).toBeDefined();
+
+    tab.hide();
+
+    expect(close).toHaveBeenCalledOnce();
+    expect(tab.getModelInputSuggest()).toBeUndefined();
+    await tab.flushDraftSave("llm.apiKey");
+    expect(saveDraft).not.toHaveBeenCalled();
+  });
+
+  it("calls reportValidity() on invalid Output folders, Daily paper limit, and Custom timezone drafts", () => {
+    const { tab, settings, saveSettings } = makeTab();
+    settings.output.dailyDir = "arxiv-daily/daily";
+    settings.output.papersDir = "arxiv-daily/papers";
+
+    // Output directory colliding with sibling
+    const dirSetting = renderSetting();
+    renderOutputDirectoryRow(tab, dirSetting as never, "dailyDir");
+    const dirInput = dirSetting.controlEl.querySelector<HTMLInputElement>("input")!;
+    const dirReport = vi.spyOn(dirInput, "reportValidity").mockReturnValue(false);
+    dirInput.value = "arxiv-daily/papers";
+    dirInput.dispatchEvent(new Event("change"));
+    expect(dirInput.classList.contains("is-invalid")).toBe(true);
+    expect(dirReport).toHaveBeenCalledOnce();
+
+    // Daily paper limit: 0 and fractional 2.5
+    const limitSetting = renderSetting();
+    renderDailyPaperLimitRow(tab, limitSetting as never);
+    const limitInput = limitSetting.controlEl.querySelector<HTMLInputElement>("input")!;
+    const limitReport = vi.spyOn(limitInput, "reportValidity").mockReturnValue(false);
+    for (const bad of ["0", "2.5"]) {
+      limitInput.value = bad;
+      limitInput.dispatchEvent(new Event("change"));
+      expect(limitInput.classList.contains("is-invalid")).toBe(true);
+    }
+    expect(limitReport).toHaveBeenCalledTimes(2);
+
+    // Custom timezone
+    const tzSetting = renderSetting();
+    renderTimezoneRow(tab, tzSetting as never);
+    const tzInput = tzSetting.controlEl.querySelector<HTMLInputElement>("input")!;
+    const tzReport = vi.spyOn(tzInput, "reportValidity").mockReturnValue(false);
+    tzInput.value = "Mars/Olympus";
+    tzInput.dispatchEvent(new Event("blur"));
+    expect(tzInput.classList.contains("is-invalid")).toBe(true);
+    expect(tzReport).toHaveBeenCalledOnce();
+
+    expect(saveSettings).not.toHaveBeenCalled();
   });
 });

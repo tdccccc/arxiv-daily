@@ -50,7 +50,7 @@ export interface PdfIdentificationEvidenceWithSource extends PdfIdentificationEv
 export const PDF_IDENTIFICATION_EVIDENCE_VERSION = 5 as const;
 
 const META_REGION_BYTES = 256 * 1024;
-const STREAM_REGEX = /(?:\r?\n)stream\r?\n/g;
+const STREAM_REGEX = /(?:\r?\n|>>)[ \t]*stream\r?\n/g;
 /**
  * Inflation limits, enforced while a stream inflates: a stream can expand a
  * thousandfold, so a size checked afterwards comes too late. Only the opening
@@ -60,9 +60,11 @@ const STREAM_REGEX = /(?:\r?\n)stream\r?\n/g;
  */
 const MAX_INFLATED_STREAM_BYTES = 2 * 1024 * 1024;
 const MAX_TOTAL_INFLATED_BYTES = 32 * 1024 * 1024;
+const MAX_TOTAL_RAW_XMP_BYTES = 4 * 1024 * 1024;
 const STREAM_TEXT_PREFIX_CHARS = 512;
 const TITLE_MIN_LENGTH = 10;
 const TITLE_MAX_LENGTH = 300;
+const XMP_MARKER_RE = /<(?:x:xmpmeta|rdf:RDF|dc:(?:identifier|title))\b|<\?xpacket\b/i;
 
 export function extractPdfIdentificationEvidence(bytes: Uint8Array): PdfIdentificationEvidence {
   const { arxivId, title } = extractPdfIdentificationEvidenceWithSource(bytes);
@@ -77,10 +79,11 @@ export function extractPdfIdentificationEvidenceWithSource(bytes: Uint8Array): P
   const latin = latin1Decode(bytes);
   if (!latin.startsWith("%PDF")) return {};
 
-  const inflated = inflateFlateStreams(bytes, latin);
+  const { inflated, rawXmp } = extractPdfStreams(bytes, latin);
   const streamTexts = inflated
     .map((text) => extractTextLiterals(text))
     .filter((text): text is string => typeof text === "string" && text.length > 0);
+  const xmpText = buildXmpCorpus(bytes, latin, rawXmp, inflated);
 
   // arXiv IDs: the Info dict's /arXivID is the submission system's own
   // identity claim and outranks any stream text — content streams can cite
@@ -90,7 +93,7 @@ export function extractPdfIdentificationEvidenceWithSource(bytes: Uint8Array): P
   const headerText = streamTexts.map((text) => text.slice(0, STREAM_TEXT_PREFIX_CHARS)).join("\n");
   const fromInfoDict = infoDictArxivId(latin);
   const fromStreamHeader = fromInfoDict ? undefined : extractArxivIdsFromText(headerText)[0]?.canonicalId;
-  const fromXmp = (fromInfoDict || fromStreamHeader) ? undefined : xmpArxivId(inflated.join("\n"));
+  const fromXmp = (fromInfoDict || fromStreamHeader) ? undefined : xmpArxivId(xmpText);
   const arxivId = fromInfoDict ?? fromStreamHeader ?? fromXmp;
   const arxivIdSource: PdfArxivIdSource | undefined = fromInfoDict
     ? "info-dict"
@@ -100,7 +103,7 @@ export function extractPdfIdentificationEvidenceWithSource(bytes: Uint8Array): P
         ? "xmp"
         : undefined;
 
-  const title = findUsableTitle(latin, inflated.join("\n"));
+  const title = findUsableTitle(latin, xmpText);
   const evidence: PdfIdentificationEvidenceWithSource = {};
   if (arxivId) {
     evidence.arxivId = arxivId;
@@ -110,25 +113,70 @@ export function extractPdfIdentificationEvidenceWithSource(bytes: Uint8Array): P
   return evidence;
 }
 
-/** Decompress every FlateDecode stream, bounded, tolerant of malformed data. */
-function inflateFlateStreams(bytes: Uint8Array, latin: string): string[] {
-  const outputs: string[] = [];
-  let total = 0;
+/**
+ * Extract FlateDecode streams (bounded) and uncompressed XMP metadata streams
+ * (ISO 32000-1 §14.3.2 requires XMP streams to be uncompressed).
+ */
+function extractPdfStreams(
+  bytes: Uint8Array,
+  latin: string,
+): { inflated: string[]; rawXmp: string[] } {
+  const inflated: string[] = [];
+  const rawXmp: string[] = [];
+  let totalInflated = 0;
+  let totalRawXmp = 0;
   let match: RegExpExecArray | null;
   STREAM_REGEX.lastIndex = 0;
   while ((match = STREAM_REGEX.exec(latin)) !== null) {
     const start = match.index + match[0].length;
     const end = latin.indexOf("endstream", start);
     if (end < 0) break;
-    if (end - start > MAX_INFLATED_STREAM_BYTES) continue;
-    const limit = Math.min(MAX_INFLATED_STREAM_BYTES, MAX_TOTAL_INFLATED_BYTES - total);
-    if (limit <= 0) break;
-    const inflated = inflateWithin(bytes.subarray(start, end), limit);
-    total += inflated.produced;
-    const text = inflated.bytes ? latin1Decode(inflated.bytes) : undefined;
-    if (text) outputs.push(text);
+    const rawLength = end - start;
+    if (rawLength > MAX_INFLATED_STREAM_BYTES) continue;
+    const rawSample = latin.slice(start, end);
+    if (XMP_MARKER_RE.test(rawSample)) {
+      if (totalRawXmp + rawLength <= MAX_TOTAL_RAW_XMP_BYTES) {
+        totalRawXmp += rawLength;
+        rawXmp.push(utf8Decode(bytes.subarray(start, end)));
+      }
+      continue;
+    }
+    const limit = Math.min(MAX_INFLATED_STREAM_BYTES, MAX_TOTAL_INFLATED_BYTES - totalInflated);
+    if (limit <= 0) continue;
+    const result = inflateWithin(bytes.subarray(start, end), limit);
+    totalInflated += result.produced;
+    const text = result.bytes ? latin1Decode(result.bytes) : undefined;
+    if (text) inflated.push(text);
   }
-  return outputs;
+  return { inflated, rawXmp };
+}
+
+function buildXmpCorpus(
+  bytes: Uint8Array,
+  latin: string,
+  rawXmp: readonly string[],
+  inflated: readonly string[],
+): string {
+  const parts: string[] = [...rawXmp];
+  if (rawXmp.length === 0) {
+    // Also tolerate uncompressed XMP packets present directly in raw PDF bytes
+    // outside a standard stream/endstream boundary.
+    let total = 0;
+    for (const pattern of [/<x:xmpmeta\b[\s\S]*?<\/x:xmpmeta>/gi, /<rdf:RDF\b[\s\S]*?<\/rdf:RDF>/gi]) {
+      for (const match of latin.matchAll(pattern)) {
+        const start = match.index;
+        const length = match[0].length;
+        if (length > MAX_INFLATED_STREAM_BYTES || total + length > MAX_TOTAL_RAW_XMP_BYTES) continue;
+        total += length;
+        parts.push(utf8Decode(bytes.subarray(start, start + length)));
+      }
+      if (parts.length > 0) break;
+    }
+  }
+  for (const text of inflated) {
+    if (XMP_MARKER_RE.test(text)) parts.push(text);
+  }
+  return parts.join("\n");
 }
 
 /**
@@ -165,7 +213,7 @@ function inflateWithin(data: Uint8Array, limit: number): { bytes?: Uint8Array; p
 /** Extract text operators `(...)` and `<hex>` string literals in stream order. */
 function extractTextLiterals(text: string): string | undefined {
   let out = "";
-  for (const match of text.matchAll(/\(((?:\\.|[^()\\]){1,400})\)|(<[0-9A-Fa-f]{2,}>)/g)) {
+  for (const match of text.matchAll(/\(((?:\\.|[^()\\]){1,400})\)|<([0-9A-Fa-f]{2,})>/g)) {
     if (match[1] !== undefined) {
       out += decodeLiteral(match[1]);
     } else {
@@ -177,16 +225,35 @@ function extractTextLiterals(text: string): string | undefined {
 }
 
 function decodeLiteral(value: string): string {
-  return value
-    .replace(/\\([nrtbf])/g, (_, code: string) => (
-      { n: "\n", r: "\r", t: "\t", b: "\b", f: "\f" } as Record<string, string>
-    )[code]!)
-    .replace(/\\(.)/g, "$1");
+  return value.replace(/\\(\r\n|\r|\n|[0-7]{1,3}|.)/g, (_, seq: string) => {
+    switch (seq) {
+      case "\r\n":
+      case "\r":
+      case "\n":
+        return "";
+      case "n":
+        return "\n";
+      case "r":
+        return "\r";
+      case "t":
+        return "\t";
+      case "b":
+        return "\b";
+      case "f":
+        return "\f";
+      default:
+        if (/^[0-7]{1,3}$/.test(seq)) {
+          return String.fromCharCode(parseInt(seq, 8) & 0xff);
+        }
+        return seq;
+    }
+  });
 }
 
 function decodeHexLiteral(value: string): string {
-  // Callers pass the captured hex content (no angle brackets).
-  const hex = value;
+  // Strip angle brackets defensively in case a caller passes `<...>`.
+  const stripped = value.startsWith("<") && value.endsWith(">") ? value.slice(1, -1) : value;
+  const hex = stripped.length % 2 === 1 ? `${stripped}0` : stripped;
   if (/^(feff|fffe)/i.test(hex)) {
     const bytes = hexToBytes(hex);
     const utf16le = bytes[0] === 0xff && bytes[1] === 0xfe;
@@ -226,32 +293,132 @@ function utf16Decode(codeUnits: number[]): string {
   return out;
 }
 
-/** XMP dc:identifier carrying an arXiv URL. */
-function xmpArxivId(allInflatedText: string): string | undefined {
-  const identifier = allInflatedText.match(/<dc:identifier>(?:<rdf:li[^>]*>)?([^<]{5,200})/i);
-  if (!identifier) return undefined;
-  const candidate = identifier[1]!;
-  return modernArxivIdFromText(candidate);
+/** XMP dc:identifier carrying an arXiv URL or ID (supports rdf:Alt/rdf:Bag/rdf:Seq and multi-line XML). */
+function xmpArxivId(xmpText: string): string | undefined {
+  if (!xmpText) return undefined;
+  for (const match of xmpText.matchAll(/<dc:identifier\b[^>]*>([\s\S]{1,4000}?)<\/dc:identifier>/gi)) {
+    const inner = match[1]!;
+    const listItems = Array.from(inner.matchAll(/<rdf:li\b[^>]*>([\s\S]{1,500}?)<\/rdf:li>/gi));
+    if (listItems.length > 0) {
+      for (const item of listItems) {
+        const candidate = decodeXmlEntities(stripXmlTags(item[1]!)).trim();
+        const id = modernArxivIdFromText(candidate);
+        if (id) return id;
+      }
+    } else {
+      const candidate = decodeXmlEntities(stripXmlTags(inner)).trim();
+      const id = modernArxivIdFromText(candidate);
+      if (id) return id;
+    }
+  }
+  for (const match of xmpText.matchAll(/\bdc:identifier\s*=\s*(?:"([^"]{5,200})"|'([^']{5,200})')/gi)) {
+    const candidate = decodeXmlEntities((match[1] ?? match[2] ?? "")).trim();
+    const id = modernArxivIdFromText(candidate);
+    if (id) return id;
+  }
+  return undefined;
+}
+
+function xmpTitle(xmpText: string): string | undefined {
+  if (!xmpText) return undefined;
+  for (const match of xmpText.matchAll(/<dc:title\b[^>]*>([\s\S]{1,4000}?)<\/dc:title>/gi)) {
+    const inner = match[1]!;
+    const listItems = Array.from(inner.matchAll(/<rdf:li\b([^>]*)>([\s\S]{1,1000}?)<\/rdf:li>/gi));
+    if (listItems.length > 0) {
+      const defaultItem = listItems.find((item) => /xml:lang\s*=\s*["']x-default["']/i.test(item[1] ?? ""));
+      const ordered = defaultItem
+        ? [defaultItem, ...listItems.filter((item) => item !== defaultItem)]
+        : listItems;
+      for (const item of ordered) {
+        const candidate = decodeXmlEntities(stripXmlTags(item[2]!)).replace(/\s+/g, " ").trim();
+        if (candidate) return candidate;
+      }
+    } else {
+      const candidate = decodeXmlEntities(stripXmlTags(inner)).replace(/\s+/g, " ").trim();
+      if (candidate) return candidate;
+    }
+  }
+  const attr = xmpText.match(/\bdc:title\s*=\s*(?:"([^"]{5,300})"|'([^']{5,300})')/i);
+  if (attr) {
+    const candidate = decodeXmlEntities((attr[1] ?? attr[2] ?? "")).replace(/\s+/g, " ").trim();
+    if (candidate) return candidate;
+  }
+  return undefined;
+}
+
+/** Strip XML tags in linear time without backtracking on repeated `<` characters. */
+function stripXmlTags(text: string): string {
+  let out = "";
+  let pos = 0;
+  while (pos < text.length) {
+    const open = text.indexOf("<", pos);
+    if (open < 0) {
+      out += text.slice(pos);
+      break;
+    }
+    out += text.slice(pos, open);
+    const close = text.indexOf(">", open + 1);
+    if (close < 0) {
+      out += text.slice(open);
+      break;
+    }
+    out += close > open + 1 ? " " : "<>";
+    pos = close + 1;
+  }
+  return out;
+}
+
+function decodeXmlEntities(text: string): string {
+  return text.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (full, entity: string) => {
+    const lower = entity.toLowerCase();
+    if (lower === "amp") return "&";
+    if (lower === "lt") return "<";
+    if (lower === "gt") return ">";
+    if (lower === "quot") return "\"";
+    if (lower === "apos") return "'";
+    if (lower.startsWith("#x")) {
+      const code = parseInt(lower.slice(2), 16);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : full;
+    }
+    if (lower.startsWith("#")) {
+      const code = parseInt(lower.slice(1), 10);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : full;
+    }
+    return full;
+  });
+}
+
+function metadataRegion(latin: string): string {
+  if (latin.length <= META_REGION_BYTES * 2) return latin;
+  return `${latin.slice(0, META_REGION_BYTES)}\n${latin.slice(latin.length - META_REGION_BYTES)}`;
 }
 
 /**
  * The Info dict's /arXivID (or /arXiv) — written by the arXiv submission
  * system — is the file's own identity claim, more authoritative than any
- * stream text (references can cite other papers). Matched in the head
- * metadata region, which is where Info dicts live.
+ * stream text (references can cite other papers). Matched in both head and
+ * tail metadata regions so non-linearized PDFs with tail Info dicts work.
  */
 function infoDictArxivId(latin: string): string | undefined {
-  const region = latin.slice(0, META_REGION_BYTES);
-  const match = region.match(/\/arXivID\s*\(([^)]{5,200})\)/i)
-    ?? region.match(/\/arXiv\s*\(([^)]{5,200})\)/i);
-  if (!match) return undefined;
-  const raw = match[1]!.trim();
+  const region = metadataRegion(latin);
+  const literal = region.match(/\/arXivID\s*\(((?:\\.|[^()\\]){5,200})\)/i)
+    ?? region.match(/\/arXiv\s*\(((?:\\.|[^()\\]){5,200})\)/i);
+  const hex = literal
+    ? null
+    : (region.match(/\/arXivID\s*<([0-9A-Fa-f]{10,400})>/i)
+      ?? region.match(/\/arXiv\s*<([0-9A-Fa-f]{10,400})>/i));
+  const raw = literal
+    ? decodeLiteral(literal[1]!).trim()
+    : hex
+      ? decodeHexLiteral(hex[1]!).trim()
+      : undefined;
+  if (!raw) return undefined;
   return modernArxivResources(raw)?.id ?? modernArxivIdFromText(raw);
 }
 
 /** /Title from the head/tail metadata region (literal, hex, or UTF-16), filtered for usability. */
-function findUsableTitle(latin: string, inflatedText: string): string | undefined {
-  const region = latin.slice(0, META_REGION_BYTES) + latin.slice(Math.max(0, latin.length - META_REGION_BYTES));
+function findUsableTitle(latin: string, xmpText: string): string | undefined {
+  const region = metadataRegion(latin);
   const literal = region.match(/\/Title\s*\(((?:\\.|[^()\\]){1,400})\)/i);
   const hex = region.match(/\/Title\s*<([0-9A-Fa-f]{2,})>/i);
   let decoded: string | undefined;
@@ -259,8 +426,7 @@ function findUsableTitle(latin: string, inflatedText: string): string | undefine
   else if (hex) decoded = decodeHexLiteral(hex[1]!);
   if (!decoded) {
     // Some writers only carry the title in XMP dc:title.
-    const xmpTitle = inflatedText.match(/<dc:title>(?:<rdf:li[^>]*>)?([^<]{5,300})/i);
-    if (xmpTitle) decoded = xmpTitle[1]!;
+    decoded = xmpTitle(xmpText);
   }
   if (!decoded) return undefined;
   const title = decoded.replace(/\s+/g, " ").trim();
@@ -285,4 +451,8 @@ function isUsableTitle(title: string): boolean {
 
 function latin1Decode(bytes: Uint8Array): string {
   return new TextDecoder("iso-8859-1").decode(bytes);
+}
+
+function utf8Decode(bytes: Uint8Array): string {
+  return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
 }

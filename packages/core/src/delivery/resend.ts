@@ -4,6 +4,7 @@ import { setTimer, clearTimer } from "../utils/timers";
 import type { ResendEmailPayload } from "./types";
 
 export const RESEND_API_URL = "https://api.resend.com/emails";
+export const RESEND_REQUEST_TIMEOUT_MS = 30_000;
 
 export interface SendViaResendOptions {
   http: HttpClient;
@@ -15,6 +16,8 @@ export interface SendViaResendOptions {
   maxAttempts?: number;
   /** Base backoff between retries in ms. Default 400. */
   baseDelayMs?: number;
+  /** Per-attempt HTTP timeout in ms. Default RESEND_REQUEST_TIMEOUT_MS (30s). */
+  timeoutMs?: number;
   signal?: AbortSignal;
   /** Injectable sleep for tests. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -89,6 +92,7 @@ export async function sendViaResend(
           text: opts.payload.text,
         }),
         responseType: "text",
+        timeoutMs: opts.timeoutMs ?? RESEND_REQUEST_TIMEOUT_MS,
         signal: opts.signal,
       });
       mayHaveReachedProvider = true;

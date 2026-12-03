@@ -111,7 +111,9 @@ describe("init e2e", () => {
     const body = await fs.readFile(cfgPath, "utf8");
     expect(body).toContain("sk-test-key");
     expect(body).toContain("detail = false");
-    expect(body.trimEnd().endsWith("schema_version = 1")).toBe(true);
+    expect(body.indexOf("schema_version = 1")).toBeGreaterThan(-1);
+    expect(body.indexOf("schema_version = 1")).toBeLessThan(body.indexOf("[llm]"));
+    expect(body).toContain('directions = [{ text = "photo-z methods", origin = "manual" }]');
     expect(body).toContain('link_style = "wikilink"');
     expect(body).toContain('log_level = "info"');
 
@@ -121,6 +123,9 @@ describe("init e2e", () => {
     expect(cfg.settings.llm.baseUrl).toBe("https://api.example.com/v1");
     expect(cfg.settings.arxiv.topics[0]?.detail).toBe(false);
     expect(cfg.settings.arxiv.topics[0]?.tag).toBe("photo-z");
+    expect(cfg.settings.arxiv.topics[0]?.directions).toMatchObject([
+      { text: "photo-z methods", origin: "manual" },
+    ]);
     expect(cfg.settings.output.summaryLanguage).toBe("en");
     expect(cfg.settings.output.linkStyle).toBe("wikilink");
     expect(cfg.settings.advanced.logLevel).toBe("info");

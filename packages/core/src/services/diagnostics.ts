@@ -49,6 +49,8 @@ export function buildDiagnosticsReport(input: DiagnosticsInput): string {
     .map(([date]) => date)
     .sort((a, b) => (a < b ? 1 : -1));
 
+  const secrets = collectDiagnosticSecrets(settings);
+
   const lines: string[] = [
     "arXiv Daily Diagnostics",
     `generatedAt: ${now.toISOString()}`,
@@ -62,7 +64,7 @@ export function buildDiagnosticsReport(input: DiagnosticsInput): string {
     "",
     "llm:",
     `  provider: ${settings.llm.provider}`,
-    `  baseUrl: ${redactUrl(settings.llm.baseUrl, { secrets: [settings.llm.apiKey] })}`,
+    `  baseUrl: ${redactUrl(settings.llm.baseUrl, { secrets })}`,
     `  model: ${settings.llm.model}`,
     `  apiKeySet: ${settings.llm.apiKey.trim() ? "yes" : "no"}`,
     `  thinkingMode: ${settings.llm.thinkingMode}`,
@@ -87,6 +89,7 @@ export function buildDiagnosticsReport(input: DiagnosticsInput): string {
     "schedule:",
     `  enabled: ${settings.schedule.enabled}`,
     `  runAtLocal: ${settings.schedule.runAtLocal}`,
+    `  runUntilLocal: ${settings.schedule.runUntilLocal}`,
     `  tickIntervalMin: ${settings.schedule.tickIntervalMin}`,
     "",
     "advanced:",
@@ -110,7 +113,16 @@ export function buildDiagnosticsReport(input: DiagnosticsInput): string {
     ...formatPaperIndex(input.paperIndex),
   ];
 
-  return `${redactText(lines.join("\n"), { secrets: [settings.llm.apiKey] })}\n`;
+  return `${redactText(lines.join("\n"), { secrets })}\n`;
+}
+
+function collectDiagnosticSecrets(settings: PluginSettings): string[] {
+  return [
+    settings.llm?.apiKey,
+    settings.email?.apiKey,
+    settings.email?.hostedToken,
+    settings.embedding?.apiKey,
+  ].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
 }
 
 function formatReasons(label: string, reasons: string[]): string[] {
@@ -123,9 +135,12 @@ function formatTopics(settings: PluginSettings): string[] {
   return settings.arxiv.topics.map((topic, index) => {
     const name = topic.name.trim() || "(empty)";
     const tag = topic.tag.trim() || "(empty)";
+    const directionCount = (topic.directions ?? []).filter(
+      (direction) => typeof direction?.text === "string" && direction.text.trim().length > 0,
+    ).length;
     return (
       `  - ${index + 1}. name="${name}", tag="${tag}", ` +
-      `detail=${topic.detail}, hasDescription=${topic.description.trim() ? "yes" : "no"}`
+      `detail=${topic.detail}, directionCount=${directionCount}`
     );
   });
 }

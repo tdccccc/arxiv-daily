@@ -10,7 +10,12 @@ import {
   shouldSendEmail,
   supportsAutomaticEmailDelivery,
 } from "../../src/delivery/delivery-state";
-import { RESEND_API_URL, formatResendFrom, sendViaResend } from "../../src/delivery/resend";
+import {
+  RESEND_API_URL,
+  RESEND_REQUEST_TIMEOUT_MS,
+  formatResendFrom,
+  sendViaResend,
+} from "../../src/delivery/resend";
 import {
   HttpTransportError,
   type HttpClient,
@@ -119,6 +124,7 @@ describe("sendViaResend", () => {
       expect.objectContaining({
         url: RESEND_API_URL,
         method: "POST",
+        timeoutMs: RESEND_REQUEST_TIMEOUT_MS,
         headers: expect.objectContaining({
           Authorization: "Bearer re_test",
         }),

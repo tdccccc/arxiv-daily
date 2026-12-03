@@ -12,6 +12,10 @@ import {
 } from "../src/cutover-control";
 import { hmacSha256Hex, sha256Hex } from "../src/crypto";
 import {
+  DELIVER_MAX_BODY_BYTES,
+  VERIFY_START_MAX_BODY_BYTES,
+} from "../src/json-body";
+import {
   hashDeviceToken,
   hashLegacyAutoDeliveryIdentity,
   hashPendingToken,
@@ -4338,5 +4342,172 @@ describe("device token lifetime", () => {
     const replay = await link();
     expect(replay.status).toBe(200);
     expect(disclosedDeviceToken(await replay.text())).toBe(token);
+  });
+});
+
+describe("bounded request body streaming and single JSON parse", () => {
+  function oversizedStream(chunkBytes: number, totalChunks: number) {
+    let pulled = 0;
+    let cancelled = false;
+    const chunk = new Uint8Array(chunkBytes).fill(0x20);
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled >= totalChunks) {
+          controller.close();
+          return;
+        }
+        pulled += 1;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    }, new CountQueuingStrategy({ highWaterMark: 0 }));
+    return {
+      stream,
+      get pulled() { return pulled; },
+      get cancelled() { return cancelled; },
+    };
+  }
+
+  it("rejects /v1/verify/start above VERIFY_START_MAX_BODY_BYTES via Content-Length pre-check before reading or parsing", async () => {
+    const env = envWith(memoryKv());
+    const source = oversizedStream(1024, 100);
+    const parseSpy = vi.spyOn(JSON, "parse");
+    const res = await worker.fetch(
+      new Request("https://relay.test/v1/verify/start", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(VERIFY_START_MAX_BODY_BYTES + 1),
+        },
+        body: source.stream,
+        duplex: "half",
+      } as RequestInit),
+      env,
+    );
+    expect(res.status).toBe(413);
+    expect(source.pulled).toBe(0);
+    expect(source.cancelled).toBe(true);
+    expect(parseSpy).not.toHaveBeenCalled();
+  });
+
+  it("aborts a chunked /v1/verify/start stream as soon as it exceeds VERIFY_START_MAX_BODY_BYTES without JSON.parse", async () => {
+    const env = envWith(memoryKv());
+    const source = oversizedStream(1024, 100);
+    const parseSpy = vi.spyOn(JSON, "parse");
+    const res = await worker.fetch(
+      new Request("https://relay.test/v1/verify/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: source.stream,
+        duplex: "half",
+      } as RequestInit),
+      env,
+    );
+    expect(res.status).toBe(413);
+    expect(source.cancelled).toBe(true);
+    // Stops right after the 5th 1 KiB chunk crosses 4 KiB rather than buffering all 100 KiB.
+    expect(source.pulled).toBeLessThanOrEqual(6);
+    expect(parseSpy).not.toHaveBeenCalled();
+  });
+
+  it("rejects /v1/deliver via Content-Length pre-check and streaming cap without parsing or calling DELIVER_GATE", async () => {
+    const { env } = await authenticatedEnv({ stageCutover: false });
+    const gateSpy = vi.spyOn(env.DELIVER_GATE!, "get");
+
+    const declaredSource = oversizedStream(1024 * 1024, 20);
+    const parseSpy1 = vi.spyOn(JSON, "parse");
+    const declaredRes = await worker.fetch(
+      new Request("https://relay.test/v1/deliver", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer device-token",
+          "Idempotency-Key": TEST_KEY_A,
+          "Content-Length": String(DELIVER_MAX_BODY_BYTES + 1),
+        },
+        body: declaredSource.stream,
+        duplex: "half",
+      } as RequestInit),
+      env,
+    );
+    expect(declaredRes.status).toBe(413);
+    expect(declaredSource.pulled).toBe(0);
+    expect(declaredSource.cancelled).toBe(true);
+    expect(gateSpy).not.toHaveBeenCalled();
+    expect(
+      parseSpy1.mock.calls.filter(([raw]) => String(raw).length > 10_000),
+    ).toHaveLength(0);
+    parseSpy1.mockRestore();
+
+    const streamedSource = oversizedStream(1024 * 1024, 20);
+    const parseSpy2 = vi.spyOn(JSON, "parse");
+    const streamedRes = await worker.fetch(
+      new Request("https://relay.test/v1/deliver", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer device-token",
+          "Idempotency-Key": TEST_KEY_A,
+        },
+        body: streamedSource.stream,
+        duplex: "half",
+      } as RequestInit),
+      env,
+    );
+    expect(streamedRes.status).toBe(413);
+    expect(streamedSource.cancelled).toBe(true);
+    expect(streamedSource.pulled).toBeLessThanOrEqual(7);
+    expect(gateSpy).not.toHaveBeenCalled();
+    expect(
+      parseSpy2.mock.calls.filter(([raw]) => String(raw).length > 10_000),
+    ).toHaveLength(0);
+  });
+
+  it("enforces DELIVER_MAX_BODY_BYTES directly inside DeliverGate without calling JSON.parse", async () => {
+    const durable = durableState();
+    const gate = new DeliverGate(durable.state, envWith(memoryKv()));
+    const source = oversizedStream(1024 * 1024, 20);
+    const parseSpy = vi.spyOn(JSON, "parse");
+    const res = await gate.fetch(
+      new Request("https://deliver-gate/run", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Device-Identity": "a".repeat(64),
+          "X-Recipient-Identity": "b".repeat(64),
+          "X-Device-Created-At": "2026-09-28T00:00:00.000Z",
+          "Idempotency-Key": TEST_KEY_A,
+        },
+        body: source.stream,
+        duplex: "half",
+      } as RequestInit),
+    );
+    expect(res.status).toBe(413);
+    expect(source.cancelled).toBe(true);
+    expect(source.pulled).toBeLessThanOrEqual(7);
+    expect(parseSpy).not.toHaveBeenCalled();
+  });
+
+  it("parses a valid /v1/deliver JSON payload only once across Worker and DeliverGate", async () => {
+    const { env } = await authenticatedEnv({ stageCutover: false });
+    vi.stubGlobal("fetch", providerSuccess());
+    const marker = "unique-single-parse-payload-marker";
+    const parseSpy = vi.spyOn(JSON, "parse");
+    const res = await worker.fetch(
+      deliveryRequest({
+        key: TEST_KEY_A,
+        subject: marker,
+        html: "<p>hello</p>",
+        text: "hello",
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    const payloadParses = parseSpy.mock.calls.filter(([raw]) =>
+      String(raw).includes(marker),
+    );
+    expect(payloadParses).toHaveLength(1);
   });
 });

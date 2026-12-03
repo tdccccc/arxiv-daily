@@ -305,3 +305,34 @@ it("renders and persists reading status and favorite marks inside the Paper Note
     { key: notePaper.key, action: "star", value: true, expected: "normal" },
   ]);
 });
+
+it("deduplicates back-to-back input and change events on Topic and Sort selects so history and api/papers fire once", async () => {
+  const { root, fetcher } = setup(url =>
+    url.pathname.endsWith("api/papers")
+      ? json(list([paper], { topics: ["Inference", "Systems"] }))
+      : undefined,
+  );
+  await ready(root);
+  const pushSpy = vi.spyOn(history, "pushState");
+  const paperCalls = () => fetcher.mock.calls.filter(([u]) => String(u).startsWith("api/papers?")).length;
+
+  const beforeTopic = paperCalls();
+  const topicSelect = root.querySelector<HTMLSelectElement>('[data-filter="topic"]')!;
+  topicSelect.value = "Systems";
+  topicSelect.dispatchEvent(new Event("input", { bubbles: true }));
+  topicSelect.dispatchEvent(new Event("change", { bubbles: true }));
+  await vi.waitFor(() => expect(paperCalls()).toBe(beforeTopic + 1));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  expect(paperCalls()).toBe(beforeTopic + 1);
+  expect(pushSpy).toHaveBeenCalledTimes(1);
+
+  const beforeSort = paperCalls();
+  const sortSelect = root.querySelector<HTMLSelectElement>('[data-filter="sort"]')!;
+  sortSelect.value = "title";
+  sortSelect.dispatchEvent(new Event("input", { bubbles: true }));
+  sortSelect.dispatchEvent(new Event("change", { bubbles: true }));
+  await vi.waitFor(() => expect(paperCalls()).toBe(beforeSort + 1));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  expect(paperCalls()).toBe(beforeSort + 1);
+  expect(pushSpy).toHaveBeenCalledTimes(2);
+});

@@ -548,14 +548,22 @@ export class LibraryWorkflow {
 }
 
 /**
- * Files still in the folder whose arXiv metadata lookup failed outright, as
- * opposed to files arXiv has answered about (`metadata-unavailable`), which
- * only an explicit scan asks again.
+ * Files still in the folder whose arXiv metadata lookup failed outright or
+ * whose content-based identification has not been judged yet (no
+ * `contentIdentificationVersion`, e.g. offline/rate-limited title lookup), as
+ * opposed to files arXiv has answered about (`metadata-unavailable`) or judged
+ * non-arXiv files, which only an explicit scan asks again.
  */
 function metadataLookupRetries(catalog: PersonalLibraryCatalog, inventory: LibraryInventory): string[] {
   const listed = new Set(inventory.entries.filter((entry) => entry.type === "file").map((entry) => entry.path));
   return Object.values(catalog.files)
-    .filter((record) => record.status === "failed" && record.reason === "metadata-fetch-failed" && listed.has(record.path))
+    .filter((record) => (
+      listed.has(record.path)
+      && (
+        (record.status === "failed" && record.reason === "metadata-fetch-failed")
+        || (record.status === "unresolved" && record.contentIdentificationVersion === undefined)
+      )
+    ))
     .map((record) => record.path)
     .sort();
 }

@@ -278,7 +278,7 @@ describe("shared LibraryWorkflow", () => {
   it("retains per-paper failures and supports the existing migration fallback store", async () => {
     const f = fixture();
     delete f.storage.writeBinary;
-    vi.mocked(f.parser.parse).mockRejectedValueOnce(new Error("bad PDF"));
+    vi.mocked(f.embedding.embed).mockRejectedValueOnce(new Error("embedding failed for one paper"));
     await f.workflow.scan();
     expect(await f.workflow.index()).toMatchObject({ indexed: 5, failed: 1 });
     const { catalog } = await f.workflow.review();
@@ -453,6 +453,27 @@ describe("shared LibraryWorkflow", () => {
 
       const third = await f.workflow.scan();
       expect(third.files["renamed.pdf"]).toEqual(second.files["renamed.pdf"]);
+      expect(request).toHaveBeenCalledTimes(2);
+    });
+
+    it("retries an unjudged unresolved file automatically before indexing an unchanged folder", async () => {
+      await resetArxivRequestCoordinatorForTests();
+      const f = withTitle();
+      const request = vi.mocked(f.options.http.request);
+      request.mockResolvedValueOnce({ status: 503, headers: {}, bodyText: "" }).mockResolvedValue(found);
+
+      const first = await f.workflow.scan();
+      expect(first.files["renamed.pdf"]).toMatchObject({ status: "unresolved" });
+      expect(first.files["renamed.pdf"]).not.toHaveProperty("contentIdentificationVersion");
+
+      await resetArxivRequestCoordinatorForTests();
+      await f.workflow.index();
+      expect(request).toHaveBeenCalledTimes(2);
+      const after = await f.workflow.review();
+      expect(after.catalog.files["renamed.pdf"]).toMatchObject({ status: "ready", arxivId: "2610.00002" });
+
+      // Once judged, subsequent indexing on the unchanged folder asks arXiv nothing more.
+      await f.workflow.index();
       expect(request).toHaveBeenCalledTimes(2);
     });
 

@@ -4,9 +4,23 @@ import { DEFAULT_UI_APPEARANCE, normalizeUiAppearancePreferences, validateUiAppe
 import { NodeFileLock, NodeStorageAdapter } from "@arxiv-daily/node-runtime";
 import { WorkbenchError } from "./documents";
 
-export interface WorkbenchPreferences { sidebarWidth: number | null; sidebarCollapsed: boolean; appearance: UiAppearancePreferences }
+export const DEFAULT_READING_FONT_SIZE = 17;
+export const MIN_READING_FONT_SIZE = 14;
+export const MAX_READING_FONT_SIZE = 22;
+
+export interface WorkbenchPreferences {
+  sidebarWidth: number | null;
+  sidebarCollapsed: boolean;
+  fontSize: number;
+  appearance: UiAppearancePreferences;
+}
 const filename = "workbench-ui.json";
-const defaults = (): WorkbenchPreferences => ({ sidebarWidth: null, sidebarCollapsed: false, appearance: { ...DEFAULT_UI_APPEARANCE } });
+const defaults = (): WorkbenchPreferences => ({
+  sidebarWidth: null,
+  sidebarCollapsed: false,
+  fontSize: DEFAULT_READING_FONT_SIZE,
+  appearance: { ...DEFAULT_UI_APPEARANCE },
+});
 export async function readPreferences(configPath: string, warn: (message: string) => void = defaultWarn): Promise<WorkbenchPreferences> {
   const file = path.join(path.dirname(configPath), filename);
   let text: string;
@@ -58,7 +72,7 @@ export async function savePreferences(configPath: string, body: Record<string, u
 function validatePatch(body: unknown): Partial<WorkbenchPreferences> {
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new WorkbenchError(400, "界面偏好无效。");
   const fields = body as Record<string, unknown>;
-  if (Object.keys(fields).some(key => !["sidebarWidth", "sidebarCollapsed", "appearance"].includes(key))) throw new WorkbenchError(400, "界面偏好包含未知字段。");
+  if (Object.keys(fields).some(key => !["sidebarWidth", "sidebarCollapsed", "fontSize", "appearance"].includes(key))) throw new WorkbenchError(400, "界面偏好包含未知字段。");
   const patch: Partial<WorkbenchPreferences> = {};
   if (Object.hasOwn(fields, "sidebarWidth")) {
     const width = fields.sidebarWidth;
@@ -68,6 +82,13 @@ function validatePatch(body: unknown): Partial<WorkbenchPreferences> {
   if (Object.hasOwn(fields, "sidebarCollapsed")) {
     if (typeof fields.sidebarCollapsed !== "boolean") throw new WorkbenchError(400, "侧栏折叠偏好无效。");
     patch.sidebarCollapsed = fields.sidebarCollapsed;
+  }
+  if (Object.hasOwn(fields, "fontSize")) {
+    const size = fields.fontSize;
+    if (typeof size !== "number" || !Number.isInteger(size) || size < MIN_READING_FONT_SIZE || size > MAX_READING_FONT_SIZE) {
+      throw new WorkbenchError(400, "阅读字号无效。");
+    }
+    patch.fontSize = size;
   }
   if (Object.hasOwn(fields, "appearance")) {
     if (!validateUiAppearancePreferences(fields.appearance)) throw new WorkbenchError(400, "请选择有效的主题和界面语言。");

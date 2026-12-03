@@ -69,7 +69,7 @@ An open Dashboard refreshes itself when a background run finishes.
 | `Show run history` | Shows the full run history |
 | `Show diagnostics` | Shows a copyable local diagnostic report (no API key) |
 
-Personal library adds its own commands (review/accept proposed directions, preview/scan/reload the catalog, index and search full text, clean up old search indexes, diagnose the full-text runtime) — see [Getting Started](../docs/getting-started.md).
+Personal library adds its own commands (review/accept proposed directions, preview/scan/reload the catalog, index and search titles and abstracts, clean up old search indexes, diagnose the library search runtime) — see [Getting Started](../docs/getting-started.md#optional-personal-library).
 
 Manual runs are gated on config validity: `Run today`, `Run all pending`, and `Run for date…` need a valid LLM config and at least one topic; `Summarize by paper ID…` needs a valid LLM config only.
 
@@ -90,11 +90,11 @@ For unattended runs on a machine that stays online, use the [CLI](../apps/cli/RE
 | **Enable** | Turns the in-app scheduler on or off |
 | **LLM** | API base URL, API key, Model, Reasoning effort |
 | **arXiv categories** | Which arXiv categories to fetch |
-| **Research topics** | Topic cards (name, tag, description, directions, detail report) and templates |
+| **Research topics** | Topic cards (Name, Directions, Detail report; quick-start templates are optional and legacy-only) |
 | **Automatic detail notes** | How often a longer paper note is written automatically (Fewer / Recommended / More) |
 | **Timezone** | Which timezone defines the current day for reports and schedules |
 | **Output & schedule** | Daily paper limit, Daily reports folder, Paper notes folder, Link style, Summary language, Run window, Check every (minutes) |
-| **Personal library** | Library (choose a folder, index it, revoke authorization), Topics from library (review proposed directions), Embedding (local or remote), Better PDF parser (optional local sidecar) |
+| **Personal library** | Library (choose a folder, index it, revoke authorization), Topics from library (review proposed directions), Embedding (local or remote) |
 | **Email delivery** | How to send, Your email, Verification code, Resend API key, From email, From name, Send test email, Daily auto-send |
 | **Advanced** | Log level |
 | **Help & feedback** | Prefilled bug-report and feature-request issues, documentation, repository |

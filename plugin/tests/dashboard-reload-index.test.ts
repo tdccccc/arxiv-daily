@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { DEFAULT_SETTINGS, PaperIndexStore } from "@arxiv-daily/core";
+import { DEFAULT_SETTINGS, OperationRegistry, PaperIndexStore, StateStore } from "@arxiv-daily/core";
 import {
   ARXIV_DAILY_DASHBOARD_VIEW,
+  refreshOpenDashboardViews,
   registerDashboardView,
 } from "../src/dashboard/view";
 
@@ -275,5 +276,240 @@ describe("dashboard scheduler toggle", () => {
       "dashboard: failed to change the scheduler state",
       expect.objectContaining({ message: "disk full" }),
     );
+  });
+});
+
+function installObsidianDomHelpers(root: HTMLElement): void {
+  const proto = HTMLElement.prototype as HTMLElement & {
+    createEl?: (tag: string, options?: { cls?: string; text?: string; attr?: Record<string, string> }) => HTMLElement;
+    createDiv?: (options?: { cls?: string; text?: string; attr?: Record<string, string> }) => HTMLElement;
+    createSpan?: (options?: { cls?: string; text?: string; attr?: Record<string, string> }) => HTMLElement;
+    addClass?: (...classes: string[]) => void;
+    removeClass?: (...classes: string[]) => void;
+    toggleClass?: (className: string, force?: boolean) => void;
+    empty?: () => void;
+    setText?: (text: string) => void;
+  };
+  proto.empty ??= function () { this.replaceChildren(); };
+  proto.setText ??= function (text) { this.textContent = text; };
+  proto.addClass ??= function (...classes) { this.classList.add(...classes); };
+  proto.removeClass ??= function (...classes) { this.classList.remove(...classes); };
+  proto.toggleClass ??= function (className, force) { this.classList.toggle(className, force); };
+  proto.createEl ??= function (tag, options = {}) {
+    const el = document.createElement(tag);
+    if (options.cls) el.className = options.cls;
+    if (options.text) el.textContent = options.text;
+    for (const [k, v] of Object.entries(options.attr ?? {})) el.setAttribute(k, v);
+    this.appendChild(el);
+    return el;
+  };
+  proto.createDiv ??= function (options = {}) { return this.createEl!("div", options); };
+  proto.createSpan ??= function (options = {}) { return this.createEl!("span", options); };
+  if (!root.isConnected) document.body.appendChild(root);
+}
+
+describe("dashboard surgical recent-dates updates & reload concurrency/isOpen guards", () => {
+  it("preserves Search input element, uncommitted debounce text, and focus across background recentDates refresh", async () => {
+    vi.useFakeTimers();
+    let resolveBackground!: (value: unknown) => void;
+    const empty = { status: "idle" as const, dates: new Set<string>(), refreshedAt: 0 };
+    let current = empty;
+    const { plugin, view } = setup({
+      snapshot: () => current,
+      refreshWithin: async () => ({
+        completed: false,
+        timedOut: true,
+        snapshot: empty,
+        refresh: new Promise((resolve) => { resolveBackground = resolve; }),
+      }),
+    });
+    Object.assign(plugin, {
+      getLibraryConnectionStatus: () => ({ kind: "disconnected" }),
+    });
+    const realRender = Object.getPrototypeOf(view).render.bind(view);
+    const realRenderLoading = Object.getPrototypeOf(view).renderLoading.bind(view);
+    view.render = realRender;
+    view.renderLoading = realRenderLoading;
+    const contentEl = (view as unknown as { contentEl: HTMLElement }).contentEl;
+    installObsidianDomHelpers(contentEl);
+
+    try {
+      await view.onOpen();
+      const searchBefore = contentEl.querySelector<HTMLInputElement>('input[type="search"]')!;
+      expect(searchBefore).not.toBeNull();
+      expect(contentEl.querySelector(".arxiv-daily-dashboard__notice")?.textContent)
+        .toContain("still refreshing in the background");
+
+      searchBefore.focus();
+      searchBefore.value = "att";
+      searchBefore.dispatchEvent(new Event("input"));
+      expect(document.activeElement).toBe(searchBefore);
+
+      // Background recentDates refresh settles mid-typing (before 250ms debounce fires).
+      current = {
+        status: "ready" as const,
+        dates: new Set(["2026-06-10"]),
+        refreshedAt: 5000,
+      };
+      resolveBackground(current);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Exact same input element stays mounted, focused, with uncommitted text intact.
+      const searchAfter = contentEl.querySelector<HTMLInputElement>('input[type="search"]')!;
+      expect(searchAfter).toBe(searchBefore);
+      expect(searchAfter.value).toBe("att");
+      expect(document.activeElement).toBe(searchBefore);
+      // Notice was cleared surgically.
+      expect(contentEl.querySelector(".arxiv-daily-dashboard__notice")).toBeNull();
+
+      // Debounced search still commits cleanly after 250ms.
+      vi.advanceTimersByTime(300);
+      expect((view as unknown as { query: { search?: string } }).query.search).toBe("att");
+    } finally {
+      await (view as unknown as { onClose(): Promise<void> }).onClose();
+      contentEl.remove();
+      vi.useRealTimers();
+    }
+  });
+
+  it("coalesces watchOperations + post-run reloadIndex/refreshOpenDashboardViews into a single vault scan", async () => {
+    const { files, storage } = makeStorage({
+      "arxiv/daily/2026-06-10.md": "## Topic\n### T\n- **Authors**: A\n- **arXiv**: [2606.00001](https://arxiv.org/abs/2606.00001)\n",
+      "arxiv/.index/papers.json": JSON.stringify({
+        schemaVersion: 3, updatedAt: "2026-06-13T00:00:00.000Z", papers: { "2606.00001": indexEntry("2606.00001") },
+      }),
+    });
+    const durable = { runState: {} as Record<string, unknown> };
+    const stateStore = new StateStore(
+      async () => ({ runState: structuredClone(durable.runState) as never }),
+      async ({ runState }) => { durable.runState = structuredClone(runState); },
+    );
+    await stateStore.load();
+    const operations = new OperationRegistry();
+    let releaseRead: (() => void) | null = null;
+    let readCount = 0;
+    const vault = {
+      getMarkdownFiles: () => Object.keys(files).filter((p) => p.endsWith(".md")).map((path) => ({ path })),
+      adapter: {
+        read: async (p: string) => {
+          readCount += 1;
+          if (releaseRead) {
+            const wait = releaseRead;
+            await new Promise<void>((resolve) => { releaseRead = () => { wait(); resolve(); }; });
+          }
+          return files[p]!;
+        },
+      },
+    };
+    let create: ((leaf: unknown) => unknown) | undefined;
+    const emptySnapshot = { status: "idle" as const, dates: new Set<string>(), refreshedAt: 0 };
+    const plugin = {
+      app: { vault, workspace: { getLeavesOfType: () => [] as unknown[] } },
+      settings: { ...DEFAULT_SETTINGS, output },
+      registerView: (type: string, creator: (leaf: unknown) => unknown) => {
+        if (type === ARXIV_DAILY_DASHBOARD_VIEW) create = creator;
+      },
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      recentDates: {
+        refreshWithin: async () => ({ completed: true, timedOut: false, snapshot: emptySnapshot }),
+        hasDate: () => false,
+        snapshot: () => emptySnapshot,
+      },
+      buildPaperIndex: () => new PaperIndexStore(storage as never, output),
+      operations,
+      stateStore,
+    };
+    registerDashboardView(plugin as never);
+    const view = create!({}) as any;
+    view.render = vi.fn();
+    view.renderLoading = vi.fn();
+    view.refreshCalendarDailyReports = async () => {};
+    plugin.app.workspace.getLeavesOfType = () => [{ view }];
+
+    await view.onOpen();
+    expect(readCount).toBe(1);
+
+    // Pause the next vault read so watchOperations's reload stays in flight
+    // while runToday/commands post-run refresh calls arrive immediately.
+    let unblock!: () => void;
+    const gate = new Promise<void>((resolve) => { unblock = resolve; });
+    vault.adapter.read = async (p: string) => {
+      readCount += 1;
+      await gate;
+      return files[p]!;
+    };
+
+    const run = operations.begin("daily-run", "Daily run");
+    await stateStore.setCompleted("2026-06-10", 1);
+    run.finish(); // watchOperations starts refreshFromVault({ fromDailyRun: true })
+
+    // Immediately afterward, manual run callers invoke reloadIndex() and refreshOpenDashboardViews({ afterDailyRun: true }).
+    const p1 = view.reloadIndex();
+    const p2 = refreshOpenDashboardViews(plugin as never, { afterDailyRun: true });
+    unblock();
+    await Promise.all([p1, p2]);
+
+    // Only ONE additional vault scan occurred (total 2: initial open + 1 post-run).
+    expect(readCount).toBe(2);
+    await view.onClose();
+  });
+
+  it("guards isOpen before render() in reloadIndex, refreshCalendarMonth, updateStar, and runBatchAction", async () => {
+    const { plugin, view } = setup();
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
+    const origRead = plugin.app.vault.adapter.read;
+    plugin.app.vault.adapter.read = async (p: string) => {
+      await readGate;
+      return origRead(p);
+    };
+
+    const opening = view.onOpen();
+    await (view as unknown as { onClose(): Promise<void> }).onClose();
+    releaseRead();
+    await opening;
+    // Closed mid-reloadIndex -> must never render after onClose().
+    expect(view.render).not.toHaveBeenCalled();
+
+    // Closed mid-refreshCalendarMonth -> must not render.
+    const internals = view as any;
+    internals.isOpen = true;
+    let releaseCal!: (map: Map<string, unknown>) => void;
+    internals.buildCalendarDailyReports = () => new Promise((resolve) => { releaseCal = resolve; });
+    internals.refreshCalendarMonth("2026-07");
+    await internals.onClose();
+    releaseCal(new Map());
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(view.render).not.toHaveBeenCalled();
+
+    // Closed mid-updateStar -> must not render.
+    internals.isOpen = true;
+    internals.entries = [indexEntry("2606.00001")];
+    let releaseStarCal!: () => void;
+    internals.refreshCalendarDailyReports = () => new Promise<void>((resolve) => { releaseStarCal = resolve; });
+    const starBtn = document.createElement("button");
+    const starring = internals.updateStar(internals.entries[0], true, starBtn);
+    await vi.waitFor(() => expect(releaseStarCal).toBeDefined());
+    await internals.onClose();
+    releaseStarCal();
+    await starring;
+    expect(view.render).not.toHaveBeenCalled();
+
+    // Closed mid-runBatchAction -> must not render.
+    internals.isOpen = true;
+    let releaseBatchCal!: () => void;
+    internals.refreshCalendarDailyReports = () => new Promise<void>((resolve) => { releaseBatchCal = resolve; });
+    const batching = internals.runBatchAction({
+      type: "set_priority",
+      arxivIds: ["2606.00001"],
+      priority: "normal",
+    });
+    await vi.waitFor(() => expect(releaseBatchCal).toBeDefined());
+    await internals.onClose();
+    releaseBatchCal();
+    await batching;
+    expect(view.render).not.toHaveBeenCalled();
   });
 });

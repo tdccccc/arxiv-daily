@@ -119,6 +119,83 @@ describe("pdf identification evidence", () => {
     expect(extractPdfIdentificationEvidence(pdf).arxivId).toBe("2309.03258");
   });
 
+  it("extracts arXiv IDs from PDF content-stream hex strings (ASCII and UTF-16BE) after stripping angle brackets", () => {
+    const asciiHex = Array.from("arXiv:2302.05010v2 [cs.LG]")
+      .map((ch) => ch.charCodeAt(0).toString(16).padStart(2, "0"))
+      .join("");
+    const pdfAscii = pdfWith([{ text: `<${asciiHex}> Tj\n(Some Title) Tj` }]);
+    expect(extractPdfIdentificationEvidenceWithSource(pdfAscii)).toEqual({
+      arxivId: "2302.05010",
+      arxivIdSource: "stream-header",
+    });
+
+    const utf16Hex = `FEFF${Array.from("arXiv:2405.12345")
+      .map((ch) => ch.charCodeAt(0).toString(16).padStart(4, "0"))
+      .join("")}`;
+    const pdfUtf16 = pdfWith([{ text: `[<${utf16Hex}>] TJ` }]);
+    expect(extractPdfIdentificationEvidenceWithSource(pdfUtf16)).toEqual({
+      arxivId: "2405.12345",
+      arxivIdSource: "stream-header",
+    });
+  });
+
+  it("parses uncompressed XMP metadata streams with multi-line rdf:Alt and rdf:Bag XML", () => {
+    const xmp = `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <dc:identifier>
+        <rdf:Bag>
+          <rdf:li>doi:10.1234/example.2025</rdf:li>
+          <rdf:li>https://arxiv.org/abs/2501.04321v2</rdf:li>
+        </rdf:Bag>
+      </dc:identifier>
+      <dc:title>
+        <rdf:Alt>
+          <rdf:li xml:lang="x-default">
+            Multi-Line Uncompressed XMP &amp; Survey Title
+          </rdf:li>
+        </rdf:Alt>
+      </dc:title>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>`;
+    const pdf = pdfWith([{ text: "No arXiv id here" }, { text: xmp, raw: true }]);
+    expect(extractPdfIdentificationEvidenceWithSource(pdf)).toEqual({
+      arxivId: "2501.04321",
+      arxivIdSource: "xmp",
+      title: "Multi-Line Uncompressed XMP & Survey Title",
+    });
+  });
+
+  it("handles malformed XMP tags with repeated '<' characters without backtracking", () => {
+    const xmp = `<x:xmpmeta><rdf:Description>
+      <dc:identifier>${"<".repeat(2000)} https://arxiv.org/abs/2502.01234v1</dc:identifier>
+      <dc:title><rdf:li xml:lang="x-default">${"<".repeat(500)}<span>Linear</span> Time XMP Title</rdf:li></dc:title>
+    </rdf:Description></x:xmpmeta>`;
+    const pdf = pdfWith([{ text: xmp, raw: true }]);
+    expect(extractPdfIdentificationEvidenceWithSource(pdf)).toEqual({
+      arxivId: "2502.01234",
+      arxivIdSource: "xmp",
+      title: "Linear Time XMP Title",
+    });
+  });
+
+  it("scans the tail metadata region for Info dict /arXivID in large non-linearized PDFs", () => {
+    const padding = " ".repeat(600 * 1024);
+    const tailPdf = bytesOf([
+      "%PDF-1.4\n",
+      padding,
+      "\n2 0 obj\n<< /arXivID (https://arxiv.org/abs/2409.09876v1) /Title (Tail Info Dict Survey Paper) >>\nendobj\n%%EOF\n",
+    ]);
+    expect(extractPdfIdentificationEvidenceWithSource(tailPdf)).toEqual({
+      arxivId: "2409.09876",
+      arxivIdSource: "info-dict",
+      title: "Tail Info Dict Survey Paper",
+    });
+  });
+
   it("decodes literal /Title metadata", () => {
     const pdf = pdfWith([{ text: "Some body text" }], ["/Title (The Cluster Mass Calibration Project) "]);
     expect(extractPdfIdentificationEvidence(pdf).title).toBe("The Cluster Mass Calibration Project");

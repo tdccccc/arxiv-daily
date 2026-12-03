@@ -10,7 +10,13 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from server import PROTOCOL_VERSION, SidecarHTTPServer, document_to_protocol  # noqa: E402
+from server import (  # noqa: E402
+    MAX_TABLE_COLUMNS,
+    PROTOCOL_VERSION,
+    SidecarHTTPServer,
+    document_to_protocol,
+    is_loopback_host_header,
+)
 
 
 class FakeParser:
@@ -21,9 +27,11 @@ class FakeParser:
 
     def __init__(self) -> None:
         self.payloads: list[bytes] = []
+        self.max_pages_calls: list[int | None] = []
 
-    def parse_pdf_bytes(self, payload: bytes) -> dict[str, object]:
+    def parse_pdf_bytes(self, payload: bytes, *, max_pages: int | None = None) -> dict[str, object]:
         self.payloads.append(payload)
+        self.max_pages_calls.append(max_pages)
         return {
             "mediaType": "application/pdf",
             "metadata": {"title": "Structured fixture"},
@@ -100,7 +108,6 @@ class SidecarServerTest(unittest.TestCase):
 
         self.assertEqual(parsed, {
             "mediaType": "application/pdf",
-            "metadata": {"title": "3 Methods"},
             "blocks": [
                 {
                     "kind": "heading",
@@ -120,6 +127,66 @@ class SidecarServerTest(unittest.TestCase):
                 },
             ],
         })
+
+    def test_maps_docling_title_label_to_heading_and_metadata_instead_of_section_headers(self) -> None:
+        page1 = [SimpleNamespace(page_no=1)]
+        document = SimpleNamespace(iterate_items=lambda: iter([
+            (SimpleNamespace(label="section_header", text="1 Introduction", level=1, prov=page1), 1),
+            (SimpleNamespace(label="title", text="Attention Is All You Need", prov=page1), 0),
+            (SimpleNamespace(label="section_header", text="3 Methods", level=1, prov=page1), 1),
+        ]))
+
+        parsed = document_to_protocol(document)
+
+        self.assertEqual(parsed["metadata"], {"title": "Attention Is All You Need"})
+        self.assertEqual(parsed["blocks"][1], {
+            "kind": "heading",
+            "text": "Attention Is All You Need",
+            "headingLevel": 1,
+            "locator": {"page": 1, "block": 1, "charStart": 0, "charEnd": 25},
+        })
+
+    def test_skips_whitespace_headings_and_none_provenance_without_crashing(self) -> None:
+        document = SimpleNamespace(iterate_items=lambda: iter([
+            (SimpleNamespace(label="section_header", text="   \t\n  ", prov=[SimpleNamespace(page_no=1)]), 1),
+            (SimpleNamespace(label="text", text="Missing prov", prov=None), 1),
+            (SimpleNamespace(label="title", text="Robust Title", prov=[SimpleNamespace(page_no=1)]), 0),
+        ]))
+
+        parsed = document_to_protocol(document)
+
+        self.assertEqual(parsed["metadata"], {"title": "Robust Title"})
+        self.assertEqual(len(parsed["blocks"]), 1)
+        self.assertEqual(parsed["blocks"][0]["text"], "Robust Title")
+
+    def test_rejects_oversized_table_column_offsets(self) -> None:
+        document = SimpleNamespace(iterate_items=lambda: iter([
+            (SimpleNamespace(
+                label="table",
+                data=SimpleNamespace(table_cells=[
+                    SimpleNamespace(
+                        start_row_offset_idx=0,
+                        start_col_offset_idx=MAX_TABLE_COLUMNS,
+                        text="Overflow",
+                    ),
+                ]),
+                prov=[SimpleNamespace(page_no=1)],
+            ), 1),
+        ]))
+
+        with self.assertRaises(ValueError):
+            document_to_protocol(document)
+
+    def test_document_to_protocol_respects_max_pages(self) -> None:
+        document = SimpleNamespace(iterate_items=lambda: iter([
+            (SimpleNamespace(label="title", text="Short Title", prov=[SimpleNamespace(page_no=1)]), 0),
+            (SimpleNamespace(label="text", text="Page 2 body", prov=[SimpleNamespace(page_no=2)]), 1),
+            (SimpleNamespace(label="text", text="Page 3 body", prov=[SimpleNamespace(page_no=3)]), 1),
+        ]))
+
+        parsed = document_to_protocol(document, max_pages=2)
+
+        self.assertEqual([b["locator"]["page"] for b in parsed["blocks"]], [1, 2])
 
     def test_docling_locator_offsets_use_utf16_code_units(self) -> None:
         document = SimpleNamespace(iterate_items=lambda: iter([(
@@ -170,3 +237,45 @@ class SidecarServerTest(unittest.TestCase):
                 status, _ = self.request(method, path, body=body, headers=headers)
                 self.assertIn(status, {400, 404, 413, 415})
         self.assertEqual(self.parser.payloads, [])
+
+    def test_validates_loopback_host_header_against_dns_rebinding(self) -> None:
+        self.assertTrue(is_loopback_host_header("127.0.0.1"))
+        self.assertTrue(is_loopback_host_header("127.0.0.1:5001"))
+        self.assertTrue(is_loopback_host_header("[::1]:5001"))
+        self.assertTrue(is_loopback_host_header("localhost:5001"))
+        for bad in [None, "", "evil.com:5001", "127.0.0.1.evil.com:5001", "localhost.evil.com", "127.0.0.1:0"]:
+            self.assertFalse(is_loopback_host_header(bad), msg=f"expected invalid host: {bad!r}")
+
+        status, payload = self.request("GET", "/v1/capabilities", headers={"Host": "evil.com:5001"})
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(payload), {"error": "forbidden-host"})
+
+        status, payload = self.request(
+            "POST",
+            "/v1/parse",
+            body=b"%PDF-fixture",
+            headers={"Content-Type": "application/pdf", "Host": "127.0.0.1.evil.com:5001"},
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(payload), {"error": "forbidden-host"})
+        self.assertEqual(self.parser.payloads, [])
+
+    def test_passes_x_max_pages_header_and_rejects_invalid_values(self) -> None:
+        status, _ = self.request(
+            "POST",
+            "/v1/parse",
+            body=b"%PDF-fixture",
+            headers={"Content-Type": "application/pdf", "X-Max-Pages": "2"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(self.parser.max_pages_calls, [2])
+
+        for bad in ["0", "-1", "abc", "100001"]:
+            status, payload = self.request(
+                "POST",
+                "/v1/parse",
+                body=b"%PDF-fixture",
+                headers={"Content-Type": "application/pdf", "X-Max-Pages": bad},
+            )
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(payload), {"error": "invalid-max-pages"})

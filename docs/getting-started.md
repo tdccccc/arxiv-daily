@@ -75,7 +75,7 @@ Uncertainty calibration for photometric redshift estimation
 Benchmarks and systematics of photometric redshift catalogs
 ```
 
-You can start from a template, then edit. Library-proposed directions must be reviewed and accepted before joining ordinary topics; unaccepted candidates never affect filtering.
+You can add topics manually or generate proposals from your personal library (legacy settings views also offer optional starter templates). Library-proposed directions must be reviewed and accepted before joining ordinary topics; unaccepted candidates never affect filtering.
 
 **Paper notes (optional depth):**  
 Each topic has a **Detail report** option: papers in that topic may get a longer **paper note** under `papers/` (not just the short entry in the daily report). Below the topic list, **Automatic detail notes** (Fewer / Recommended / More) controls how often those notes are created automatically. You can always create a paper note manually later (for example **Summarize by arXiv ID**).
@@ -170,6 +170,19 @@ Connect one local paper-library folder — including a folder outside your vault
 - When you add, remove or rename PDFs in the folder, running the index is enough: it first compares a local listing of the folder with the last scan and, only if they differ, rescans, asking arXiv about the new papers alone. An unchanged folder is not rescanned and makes no network request. After indexing, a notice tells you once 3 or more new papers are not yet reflected in your direction suggestions. It only offers: no model is called until you choose **Update direction suggestions** in the review, which sends only the new papers (with your existing directions) to the model and then tells you how many of them your existing directions already cover. You can start the same update from the CLI with `library propose --new`.
 - After several library changes you can reclaim unused search indexes: close every other Obsidian window, CLI task and workbench client that uses the same vault, keep them closed, then run **Clean up old personal library search indexes…** from the command palette and confirm (CLI: `arxiv-daily library maintain --other-clients-closed`). The current and backup indexes are kept, and it never runs automatically.
 
+Key Obsidian commands for the personal library (available from the command palette once a folder is selected):
+
+| Command | Action |
+|---|---|
+| `Review personal library directions` | Inspect, edit, preview, or accept proposed topics/directions, or update suggestions from newly added papers |
+| `Preview personal library files` | List eligible PDFs and ignored files locally (read-only, no model authorization required) |
+| `Scan personal library folder (rebuild catalog)` | Walk the library folder, re-identify PDFs, and rebuild the local catalog |
+| `Reload personal library catalog from disk` | Reload the saved catalog from disk without rescanning the folder |
+| `Index personal library titles and abstracts` | Build or incrementally update the title-and-abstract search index (auto-rescans if the folder changed) |
+| `Search personal library titles and abstracts…` | Search indexed library papers by title and abstract and open the matching local PDF |
+| `Clean up old personal library search indexes…` | Reclaim unused search index generations after closing other clients |
+| `Diagnose library search runtime` | Check local PDF extraction (`pdf.js`) and embedding runtime readiness |
+
 ## Troubleshooting
 
 | Problem | What to try |
@@ -195,4 +208,4 @@ arxiv-daily init          # interactive setup; Enter keeps defaults
 arxiv-daily run --today
 ```
 
-Config: `~/.config/arxiv-daily/config.toml`. Uninstall: `npm uninstall -g arxiv-daily` (config/vault kept). On Windows, prefer **WSL** for CLI scheduling, or stay on the plugin. Details: [CLI README](../apps/cli/README.md) · [0.3.4 notes](releases/0.3.4.md).
+Config: `~/.config/arxiv-daily/config.toml`. Uninstall: `npm uninstall -g arxiv-daily` (config/vault kept). On Windows, prefer **WSL** for CLI scheduling, or stay on the plugin. Details: [CLI README](../apps/cli/README.md) · [Workbench guide](workbench.md).

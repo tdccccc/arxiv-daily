@@ -209,15 +209,59 @@ function stripNoise(doc: Document) {
   }
 }
 
+function extractLeadingTextBeforeHeading(el: Element, parts: string[]): boolean {
+  if (/^h[2-4]$/i.test(el.tagName)) return false;
+  if (!el.querySelector("h2, h3, h4")) {
+    const t = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+    if (t) parts.push(t);
+    return true;
+  }
+  if (el.tagName.toLowerCase() === "section") {
+    return false;
+  }
+  for (const child of Array.from(el.childNodes)) {
+    if (child.nodeType === 3) {
+      const t = (child.textContent ?? "").replace(/\s+/g, " ").trim();
+      if (t) parts.push(t);
+    } else if (child.nodeType === 1) {
+      if (!extractLeadingTextBeforeHeading(child as Element, parts)) return false;
+    }
+  }
+  return true;
+}
+
 function textBetween(start: Element): string {
   const parts: string[] = [];
   let n: Element | null = start.nextElementSibling;
   while (n && !/^h[2-4]$/i.test(n.tagName)) {
+    if (n.tagName.toLowerCase() === "section" && n.querySelector("h2, h3, h4")) {
+      // Child <section> with its own heading is extracted under that heading.
+      n = n.nextElementSibling;
+      continue;
+    }
+    if (n.querySelector("h2, h3, h4")) {
+      extractLeadingTextBeforeHeading(n, parts);
+      break;
+    }
     const t = (n.textContent ?? "").replace(/\s+/g, " ").trim();
     if (t) parts.push(t);
     n = n.nextElementSibling;
   }
   return parts.join("\n");
+}
+
+function extractAbstractDivText(doc: Document, limit: number): string {
+  const abstractDiv = doc.querySelector("div.ltx_abstract");
+  if (!abstractDiv) return "";
+  for (const titleEl of Array.from(
+    abstractDiv.querySelectorAll("h6.ltx_title_abstract, .ltx_title_abstract"),
+  )) {
+    titleEl.parentNode?.removeChild(titleEl);
+  }
+  return (abstractDiv.textContent ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, limit);
 }
 
 export function extractAbstractConclusion(
@@ -229,13 +273,9 @@ export function extractAbstractConclusion(
   stripNoise(doc);
   const sections: string[] = [];
 
-  const abstractDiv = doc.querySelector("div.ltx_abstract");
-  if (abstractDiv) {
-    const txt = (abstractDiv.textContent ?? "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, opts.sectionCharLimit);
-    if (txt) sections.push(`## Abstract\n${txt}`);
+  const abstractText = extractAbstractDivText(doc, opts.sectionCharLimit);
+  if (abstractText) {
+    sections.push(`## Abstract\n${abstractText}`);
   }
 
   const headers = Array.from(doc.querySelectorAll("h2, h3, h4"));
@@ -269,6 +309,7 @@ export function extractSections(
     index: number;
   };
   const all: S[] = [];
+  let hasAbstractSection = false;
   for (const [index, h] of headers.entries()) {
     const title = (h.textContent ?? "").trim();
     const body = textBetween(h).slice(0, opts.sectionCharLimit);
@@ -277,11 +318,26 @@ export function extractSections(
     if (kinds.some((k) => ["reference", "appendix", "acknowledgement"].includes(k))) {
       continue;
     }
+    if (kinds.includes("abstract")) hasAbstractSection = true;
     const priority = kinds.some((k) => k === "abstract" || k === "conclusion");
     const rank = sectionRank(kinds, priority);
-    all.push({ title, body, kinds, priority, rank, index });
+    all.push({ title, body, kinds, priority, rank, index: index + 1 });
   }
   if (all.length === 0) return null;
+
+  if (!hasAbstractSection) {
+    const abstractText = extractAbstractDivText(doc, opts.sectionCharLimit);
+    if (abstractText) {
+      all.unshift({
+        title: "Abstract",
+        body: abstractText,
+        kinds: ["abstract"],
+        priority: true,
+        rank: 0,
+        index: 0,
+      });
+    }
+  }
 
   const reserved = all.filter((s) => s.priority).reduce((sum, s) => sum + s.body.length, 0);
   const budget = opts.paperCharLimit - reserved;

@@ -15,21 +15,30 @@ export interface SetupStatus {
   schedulerReasons: string[];
 }
 
-/** True once every guide milestone is complete at the same time. */
+/**
+ * True once the configuration is ready to run and the first report has
+ * completed. Turning on automatic scheduling is optional (matching Workbench
+ * `settings-setup.ts`), so manual-run and external-scheduler users complete
+ * setup once their first report exists.
+ */
 export function isSetupComplete(
-  status: Pick<SetupStatus, "readyToRun" | "firstReportComplete" | "scheduleEnabled">,
+  status: Pick<SetupStatus, "readyToRun" | "firstReportComplete"> & {
+    scheduleEnabled?: boolean;
+  },
 ): boolean {
-  return status.readyToRun && status.firstReportComplete && status.scheduleEnabled;
+  return status.readyToRun && status.firstReportComplete;
 }
 
 /**
- * The guide is for first-time setup only: it shows until every milestone is
- * complete at once, then stays hidden for good (tracked by the persisted
+ * The guide is for first-time setup only: it shows until required milestones
+ * are complete at once, then stays hidden for good (tracked by the persisted
  * `settings.onboarding.guideCompleted` marker), even if the user later turns
  * the schedule off or their configuration becomes invalid again.
  */
 export function shouldRenderSetupGuide(
-  status: Pick<SetupStatus, "readyToRun" | "firstReportComplete" | "scheduleEnabled">,
+  status: Pick<SetupStatus, "readyToRun" | "firstReportComplete"> & {
+    scheduleEnabled?: boolean;
+  },
   guideCompleted: boolean,
 ): boolean {
   if (guideCompleted) return false;
@@ -37,13 +46,15 @@ export function shouldRenderSetupGuide(
 }
 
 /**
- * Persist the "guide completed" marker the first time all milestones are
+ * Persist the "guide completed" marker the first time required milestones are
  * true at once. Idempotent; returns whether it just flipped from false to
  * true so a caller can show a one-time completion confirmation.
  */
 export function markSetupGuideCompleteIfDone(
   settings: PluginSettings,
-  status: Pick<SetupStatus, "readyToRun" | "firstReportComplete" | "scheduleEnabled">,
+  status: Pick<SetupStatus, "readyToRun" | "firstReportComplete"> & {
+    scheduleEnabled?: boolean;
+  },
 ): boolean {
   if (settings.onboarding.guideCompleted || !isSetupComplete(status)) return false;
   settings.onboarding.guideCompleted = true;

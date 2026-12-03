@@ -154,7 +154,7 @@ svg{display:block;width:100%;height:100%;min-height:240px}
 <script type="application/json" id="report-data">
 {
   "title": "arXiv Daily 架构地图",
-  "summary": "Obsidian 插件和一次性 CLI 都在本机加载同一个业务 Core；Core 生成日报和论文笔记，把内容与运行状态写进 Vault，并可直接或经官方 Relay 发送邮件。VS Code Companion 独立读取索引并启动 CLI。",
+  "summary": "Obsidian 插件与 Node CLI（含本地阅读工作台 arxiv-daily ui）都在本机加载同一个业务 Core；DSH 插件把同一阅读工作台嵌入侧栏；Core 驱动日报、论文总结、个人文献库（标题与摘要索引及方向建议），把内容与运行状态写进 Vault，并可直接或经官方 Relay 发送邮件。VS Code Companion 内置 Core PaperIndexStore 与跨进程锁读写索引并启动 CLI。",
   "modules": [
     {
       "id": "plugin",
@@ -216,20 +216,21 @@ svg{display:block;width:100%;height:100%;min-height:240px}
     },
     {
       "id": "cli",
-      "label": "CLI / 一次性 Host",
+      "label": "CLI / Host 与阅读工作台",
       "layer": "entry",
-      "summary": "按命令组装 Core，执行后退出",
-      "detail": "`arxiv-daily` 是 Node.js 20.11+ 的一次性命令产品，不是常驻 daemon。用户、VS Code Companion 或 OS cron 启动进程后，CLI 读取固定 TOML、组装 Node adapters 与共享 Core，执行命令并用退出码报告结果。",
+      "summary": "按命令组装 Core，或提供本地浏览器阅读工作台",
+      "detail": "`arxiv-daily` 是 Node.js 20.19+ 的命令行产品，同时提供本地浏览器阅读工作台（`arxiv-daily ui`，仅监听 `127.0.0.1`）。命令行子命令（`run`、`email`、`library` 等）执行完毕即退出，不驻留后台 daemon；运行 `arxiv-daily ui` 时提供交互式阅读界面与可选的进程内工作台定时检查。",
       "notes": [
-        "`run --today` 与 `run --date` 经过 Core Scheduler；`run --id` 调用独立的 Manual Fetch 用例。",
-        "schedule 子命令生成调用 arxiv-daily run --today 的 cron 行并负责 show/install/uninstall；真正的定时唤醒由操作系统 cron 执行，不会启动仓库内 daemon。",
-        "CLI 的 Atom metadata、HTML 和 source cache 由运行时组装入口创建并按过期时间清理；init/update/schedule/data/status 等直接命令不组装 Core。",
+        "`run --today` 与 `run --date` 经过 Core Scheduler；`run --id` 调用独立的 Manual Fetch 用例；`library` 子命令驱动个人文献库的连接、授权、扫描、标题与摘要索引、检索和方向建议。",
+        "schedule 子命令生成调用 arxiv-daily run --today 的 cron 行并负责 show/install/uninstall；真正的定时唤醒由操作系统 cron 执行，与工作台内置的 workbench_schedule 互不干扰。",
+        "CLI 的 Atom metadata、HTML 和 source cache 由运行时组装入口创建并按过期时间清理；init/update/schedule/data/status 等直接命令不组装完整流水线。",
         "CLI 配置默认位于 XDG/APPDATA 下的 arxiv-daily/config.toml，不在 Vault 内；从中读取 Vault 根目录、产品设置和 secrets，不会读取或同步 Obsidian 插件数据。",
         "init 通过 NodeStorageAdapter.writeTextAtomic 将配置写入同目录的临时文件再 rename 到目标；POSIX 文件权限为 0600，新建配置目录为 0700。覆盖或保留现有配置的路径都使用此写入方式；不会在普通读取配置时修改权限。"
       ],
       "evidence": [
         "apps/cli/src/main.ts (runCli)",
         "apps/cli/src/runtime.ts (buildCliRuntime)",
+        "apps/cli/src/workbench/server.ts (createWorkbenchServer)",
         "apps/cli/src/config-path.ts (resolveCliConfigPath)",
         "apps/cli/src/init.ts (runInit)",
         "packages/node-runtime/src/storage-adapter.ts (NodeStorageAdapter.writeTextAtomic)",
@@ -243,14 +244,35 @@ svg{display:block;width:100%;height:100%;min-height:240px}
       "parent": "cli",
       "layer": "entry",
       "summary": "解析命令、输出与退出码",
-      "detail": "`runCli` 解析 init、run、email、schedule、data 和 update 命令。init/update、schedule、data 与 email status 在入口直接处理；只有 run、email test/verify 等需要 Core 的路径才调用 `buildRuntime`，并把取消、命令错误或子流程结果映射为终端输出与退出码。",
+      "detail": "`runCli` 解析 init、status、ui、papers、library、run、email、schedule、data 和 update 命令。init/update、schedule、data 与 email status 在入口直接处理；ui 启动本地阅读工作台；run、library、email test/verify 等调用 Core 运行时，并把取消、命令错误或子流程结果映射为终端输出与退出码。",
       "evidence": [
         "apps/cli/src/main.ts (runCli)",
+        "apps/cli/src/library-cmd.ts (runLibraryCommand)",
         "apps/cli/src/schedule-cmd.ts (buildCronLines, scheduleInstall)",
         "apps/cli/src/config.ts (scheduleFireSlots)"
       ],
       "notes": [
         "异步子命令在统一错误和信号清理边界内 await。cron install 在读取或修改 crontab 前校验运行窗口与可执行路径；控制字符被拒绝，shell 特殊字符和 % 被转义。"
+      ]
+    },
+    {
+      "id": "cli.workbench",
+      "label": "阅读工作台（arxiv-daily ui）",
+      "parent": "cli",
+      "layer": "frontend",
+      "summary": "本地浏览器阅读器、设置、个人文献库与方向审核",
+      "detail": "由 `arxiv-daily ui` 启动的本机回环（`127.0.0.1`）HTTP 服务与 Web 前端，无需 Obsidian 即可浏览日报日历、论文列表、论文概览与带数学公式（KaTeX）的 Markdown 正文，管理阅读状态与收藏，配置共享设置与外观（主题与中英文界面语言），浏览/检索个人文献库并审核候选方向。阅读和浏览不改写 Markdown，也不调用模型。",
+      "notes": [
+        "支持图形化首次设置；生成任务通过子进程运行 CLI 流程并用 IPC 消息 `arxiv-daily/cancel` 取消。",
+        "可选的 `workbench_schedule` 在工作台进程打开期间定时检查日报，与外部 cron 独立。",
+        "同样作为 DSH 集成插件（extensions/dsh-arxiv-daily）的嵌入界面，通过 `--frame-origin` 限制来源并通过 `--exit-on-stdin-close` 随宿主退出。"
+      ],
+      "evidence": [
+        "apps/cli/src/workbench/launch.ts (runWorkbench)",
+        "apps/cli/src/workbench/server.ts (createWorkbenchServer)",
+        "apps/cli/src/workbench/papers.ts (queryWorkbenchPapers)",
+        "apps/cli/src/workbench/library.ts (workbenchLibraryHandlers)",
+        "apps/cli/src/workbench/web/app.ts (mountWorkbench)"
       ]
     },
     {
@@ -366,16 +388,38 @@ svg{display:block;width:100%;height:100%;min-height:240px}
       "parent": "core",
       "layer": "core",
       "summary": "查询、筛选并修改阅读状态",
-      "detail": "Core 提供 Dashboard 查询、tab 规则、统计、动作规划、本地搜索和 Markdown 历史对账。Obsidian Dashboard 复用这些函数，并通过 `PaperIndexStore` 更新阅读状态、优先级、项目关联、PDF 和 Project Note。",
+      "detail": "Core 提供 Dashboard 查询、tab 规则、统计、动作规划、本地搜索、Markdown 历史对账以及共享设置 schema 与双语界面文案。Obsidian Dashboard 与阅读工作台复用这些共享能力，并通过 `PaperIndexStore` 更新阅读状态、优先级、项目关联、PDF 和 Project Note。",
       "notes": [
-        "VS Code Companion 没有复用这组 Core 模型和写入语义；它保留自己的 JavaScript Dashboard model。"
+        "VS Code Companion 已通过内置 Core `PaperIndexStore` 与跨进程锁读写 `papers.json`，但 Webview 视图仍保留自己的 JavaScript Dashboard model。"
       ],
       "evidence": [
         "packages/core/src/dashboard/model.ts (queryDashboard)",
         "packages/core/src/dashboard/history-sync.ts (syncDashboardHistory)",
         "packages/core/src/dashboard/paper-search-index.ts (PaperSearchIndex)",
+        "packages/core/src/settings/schema.ts (getBusinessSettingsSections)",
+        "packages/core/src/presentation/reading-translations.ts (readingMessages)",
         "packages/core/src/services/pdf.ts (PdfService)",
         "packages/core/src/services/project-notes.ts (ProjectNotesService)"
+      ]
+    },
+    {
+      "id": "core.library",
+      "label": "个人文献库与方向建议",
+      "parent": "core",
+      "layer": "core",
+      "summary": "只读目录扫描、标题摘要索引与主题方向建议",
+      "detail": "宿主无关的个人文献库子系统。通过只读 `ScopedLibrarySource` 扫描用户选定的 PDF 目录（不跟随符号链接，单文件上限 25 MiB）并维护 `PersonalLibraryCatalogStore`。遵循 ADR 0013，检索索引只覆盖论文标题与摘要（本地 `multilingual-e5-small` 或显式授权的远程嵌入，结合分代 BM25 与稠密索引做混合检索，无正文切片）。紧密聚类生成证据组后，由模型按 ADR 0012/0014 组织为 2–4 个主题及一行方向候选（或判定已有方向覆盖）；索引完成后以本地计数（阈值 3 篇，不调模型）提醒新增论文，由研究者手动触发仅发送新论文的增量重扫（ADR 0015 §3–4）。接受后的方向直接写入普通 `settings.arxiv.topics`，不保留库证据。",
+      "notes": [
+        "模型处理与远程嵌入需要用户按精确披露指纹授权；仅查看文件清单、浏览目录或打开本地 PDF 不调用模型。",
+        "个人新颖性（personal novelty）已于 ADR 0015 撤回，不再存在于流水线或阅读界面。"
+      ],
+      "evidence": [
+        "packages/core/src/library/library-workflow.ts (LibraryWorkflow)",
+        "packages/core/src/library/scoped-library-source.ts (ScopedLibrarySource)",
+        "packages/core/src/library/personal-library-catalog.ts (PersonalLibraryCatalogStore)",
+        "packages/core/src/library/fulltext/index-orchestration.ts (indexPersonalLibraryFullText)",
+        "packages/core/src/library/personal-library-direction-proposer.ts (proposePersonalLibraryDirections)",
+        "packages/core/src/library/personal-library-change.ts (listUnaccountedLibraryPapers)"
       ]
     },
     {
@@ -383,16 +427,17 @@ svg{display:block;width:100%;height:100%;min-height:240px}
       "label": "索引与运行数据服务",
       "parent": "core",
       "layer": "core",
-      "summary": "写索引、状态、checkpoint 与 claim",
-      "detail": "Core 存储服务定义索引、运行状态、checkpoint 和投递数据的格式与提交顺序。PaperIndexStore 先经过进程内路径队列，再持有机器本地索引锁执行整段读取、修改、校验和保存；异常路径也释放锁。真正 I/O 由 Host 的 StorageAdapter 执行。",
+      "summary": "写索引、状态、筛选记录、checkpoint 与 claim",
+      "detail": "Core 存储服务定义索引、运行状态、筛选决定记录、checkpoint 和投递数据的格式与提交顺序。PaperIndexStore 先经过进程内路径队列，再持有机器本地索引锁执行整段读取、修改、校验和保存；异常路径也释放锁。真正 I/O 由 Host 的 StorageAdapter 执行。",
       "notes": [
         "索引锁的资源名为 paper-index:<papersJsonPath>；NodeFileLock 再按 canonical Vault root 隔离，不提供跨机器分布式互斥。",
-        "StateStore 写后从权威路径重新读取；VS Code Companion 的直接索引写入不经过 Core 的队列和共享锁。"
+        "StateStore 写后从权威路径重新读取；Obsidian、CLI（含工作台）与 VS Code Companion 共用 PaperIndexStore 与本机跨进程锁。"
       ],
       "evidence": [
         "packages/core/src/services/paper-index.ts (PaperIndexStore)",
         "packages/core/src/services/state-store.ts (StateStore)",
         "packages/core/src/services/run-history.ts (RunHistoryStore)",
+        "packages/core/src/services/filter-decision-record-store.ts (FilterDecisionRecordStore)",
         "packages/core/src/services/daily-filter-checkpoint-store.ts (DailyFilterCheckpointStore)",
         "packages/core/src/services/daily-summary-checkpoint-store.ts (DailySummaryCheckpointStore)",
         "packages/core/src/delivery/delivery-state.ts (claimAutomaticDelivery)"
@@ -486,10 +531,10 @@ svg{display:block;width:100%;height:100%;min-height:240px}
       "parent": "vault",
       "layer": "data",
       "summary": "用户状态与可修复字段并存",
-      "detail": "`papers.json` 是会被多个界面修改的共享索引，不是可以整文件重建的投影。status、priority、projects、citation 和 Zotero 关联等字段承载用户决策；dailyReports、结构化 summary、detail/paperPath 等生成字段可以根据 Markdown 和已验证文件做对账修复。",
+      "detail": "`papers.json` 是会被多个界面修改的共享索引，不是可以整文件重建的投影。status、priority、projects、citation 和 Zotero 关联等字段承载用户决策；dailyReports、结构化 summary（含 sourceSections）、detail/paperPath 等生成字段可以根据 Markdown 和已验证文件做对账修复。",
       "notes": [
-        "当前 schemaVersion 为 4，map key 是 paperKey，例如 arxiv:2606.12345。",
-        "PaperIndexStore 接受 bare arXiv ID 做兼容查询，但写回磁盘时规范化为 paperKey。"
+        "当前 schemaVersion 为 5，map key 是 paperKey，例如 arxiv:2606.12345。",
+        "PaperIndexStore 接受 bare arXiv ID 做兼容查询，但写回磁盘时规范化为 paperKey；旧版本遗留的 noveltyByReport 字段在下次保存时自动丢弃。"
       ],
       "evidence": [
         "packages/core/src/services/paper-index.ts (PAPER_INBOX_SCHEMA_VERSION)",
@@ -498,14 +543,33 @@ svg{display:block;width:100%;height:100%;min-height:240px}
       ]
     },
     {
+      "id": "vault.library",
+      "label": "个人文献库索引与提案",
+      "parent": "vault",
+      "layer": "data",
+      "summary": "目录记录、标题摘要索引与候选提案",
+      "detail": "存放在 `.index` 下的个人文献库派生数据与候选提案，独立于 `papers.json`：包括 `personal-library-catalog.json`（只读扫描得到的本地 PDF 目录记录）、`personal-library-knowledge-base/`（按目录与识别指纹分片的标题与摘要文档及分代 BM25/稠密索引）和 `personal-library-proposal.json`（schema v6，记录候选主题/方向、覆盖证据和已计入论文集合 `accountedPaperKeys`）。",
+      "notes": [
+        "接受后的方向只写入宿主自己的 `settings.arxiv.topics`，不存在单独的 confirmed interest profile 文档。",
+        "旧搜索索引版本在所有客户端关闭后通过 `library maintain --other-clients-closed` 或 Obsidian 清理命令回收。"
+      ],
+      "evidence": [
+        "packages/core/src/library/personal-library-catalog.ts (PersonalLibraryCatalogStore)",
+        "packages/core/src/library/fulltext/knowledge-base-store.ts (FullTextKnowledgeBaseFileStore)",
+        "packages/core/src/library/fulltext/generation-index-store.ts (FullTextGenerationIndexStore)",
+        "packages/core/src/library/personal-library-proposal-store.ts (PersonalLibraryProposalStore)"
+      ]
+    },
+    {
       "id": "vault.run-control",
       "label": "运行控制数据",
       "parent": "vault",
       "layer": "data",
-      "summary": "状态、历史与生成 checkpoints",
-      "detail": "Scheduler 和 Daily Pipeline 在 `.index` 下保存运行状态、追加历史和两类日期 checkpoint。这些文件分别服务于调度决策、诊断和中断恢复，语义不同。",
+      "summary": "状态、历史、筛选决定与生成 checkpoints",
+      "detail": "Scheduler 和 Daily Pipeline 在 `.index` 下保存运行状态、追加历史、筛选决定记录和两类日期 checkpoint。这些文件分别服务于调度决策、诊断评估和中断恢复，语义不同。",
       "evidence": [
         "packages/core/src/services/state-store.ts (deriveStorageStateStorePaths)",
+        "packages/core/src/services/filter-decision-record-store.ts (FilterDecisionRecordStore)",
         "packages/core/src/services/daily-filter-checkpoint-store.ts (deriveDailyFilterCheckpointPaths)",
         "packages/core/src/services/daily-summary-checkpoint-store.ts (deriveDailySummaryCheckpointPaths)"
       ]
@@ -516,9 +580,20 @@ svg{display:block;width:100%;height:100%;min-height:240px}
       "parent": "vault.run-control",
       "layer": "data",
       "summary": "Scheduler 的权威运行状态",
-      "detail": "StateStore 记录每个日期的 `pending`、`running`、`completed`、`failed_transient`、`failed_permanent` 或 `skipped`，以及尝试次数和错误。Scheduler 用这些状态决定是否跳过、退避或重试；启动时超过 1 小时仍为 `running` 的日期会被标记为 `failed_permanent`。",
+      "detail": "StateStore 记录每个日期的 `pending`、`running`、`completed`、`failed_transient`、`failed_permanent` 或 `skipped`，以及尝试次数和错误。Scheduler 用这些状态决定是否跳过、退避或重试；跨进程持锁发现残留 `running`（或无跨进程锁时超过 1 小时）会回收为 `failed_transient`，达到 10 次上限时升级为 `failed_permanent`。",
       "evidence": [
         "packages/core/src/services/state-store.ts (StateStore)"
+      ]
+    },
+    {
+      "id": "vault.run-control.decisions",
+      "label": "filter-decisions/",
+      "parent": "vault.run-control",
+      "layer": "data",
+      "summary": "持久化筛选决定记录（保留 180 天）",
+      "detail": "在日报提交或当日无匹配完成后写入，紧凑记录每篇候选论文的分类、命中方向、相关度分数、是否入选日报及是否见到摘要（不含原文摘要或完整请求）。按日期保留 180 天，仅用于筛选质量评估，永不作为缓存复用。",
+      "evidence": [
+        "packages/core/src/services/filter-decision-record-store.ts (FilterDecisionRecordStore)"
       ]
     },
     {
@@ -596,20 +671,37 @@ svg{display:block;width:100%;height:100%;min-height:240px}
       ]
     },
     {
+      "id": "dsh",
+      "label": "DSH 集成插件",
+      "layer": "frontend",
+      "summary": "在 DeepSeek Harness 侧栏中嵌入本地阅读工作台",
+      "detail": "`extensions/dsh-arxiv-daily` 是独立的 DSH 扩展包（`dsh-arxiv-daily`，独立版本与发布流水线）。它在 DeepSeek Harness 的左右侧栏注册固定 `arxiv-daily` 入口，在本机拉起内置的 `arxiv-daily ui` 工作台子进程并嵌入展示；Agent 对话保持为辅助入口，打开、搜索和标记都不触发对话模型调用。",
+      "notes": [
+        "直接复用本机 CLI 的 `config.toml` 与共享 Vault 数据，模型 API 设置与 DSH 对话模型完全独立。",
+        "仅支持本机 DSH；工作台子进程绑定单次会话的页面来源（`--frame-origin`）并通过 `--exit-on-stdin-close` 随 DSH 一起停止。"
+      ],
+      "evidence": [
+        "extensions/dsh-arxiv-daily/src/host.mjs",
+        "extensions/dsh-arxiv-daily/src/workbench-process.mjs",
+        "extensions/dsh-arxiv-daily/src/client.mjs",
+        "extensions/dsh-arxiv-daily/README.md"
+      ]
+    },
+    {
       "id": "vscode",
       "label": "VS Code Companion",
       "layer": "frontend",
-      "summary": "独立读索引，并启动 CLI",
-      "detail": "Companion 是独立 VS Code 扩展，不是共享 Core 的第三个 Host。它显示自己的 Webview Dashboard，直接读写固定路径的 `papers.json`，并通过 `ProcessExecution` 启动外部 `arxiv-daily` CLI。",
+      "summary": "内置 Core PaperIndexStore 读写索引，并启动 CLI",
+      "detail": "Companion 是独立 VS Code 扩展（`out/extension.js` 内联打包 `@arxiv-daily/core` 与 `@arxiv-daily/node-runtime`）。它显示自己的 Webview Dashboard，通过 Core `PaperIndexStore` 与同机跨进程文件锁读写本地 Vault 的 `papers.json`，并通过 `ProcessExecution` 启动外部 `arxiv-daily` CLI。",
       "notes": [
-        "扩展复制了一套 JavaScript Dashboard model，没有调用 Core 的 query/action/history-sync。",
-        "它固定读取 arxiv-daily/.index/papers.json，无法跟随 Core 根据自定义 dailyDir/papersDir 推导出的索引位置。",
-        "当前 Dashboard 发回 bare arXiv ID，但 Core v4 的 map key 是 paperKey；在 v4 索引上修改状态或打开资源可能得到“not in papers.json”。",
-        "直接 read-modify-write 绕过 PaperIndexStore 的写入队列、校验和备份恢复，和 Plugin/CLI 并发写入时可能覆盖更新。"
+        "扩展打包并复用了 Core `PaperIndexStore`、`NodeStorageAdapter` 与 `NodeFileLock`，与 Obsidian 插件和 CLI 共享同一跨进程索引锁、临时文件与备份保护，并发更新不会互相覆盖。",
+        "写入前通过 `store.inspect().recoveredFromBackup` 拒绝覆盖损坏或由更新版本写入的 `papers.json`。",
+        "Webview 视图层仍使用本地 JavaScript Dashboard model，且目前按默认布局读取 `arxiv-daily/.index/papers.json`（不支持虚拟工作区）。"
       ],
       "evidence": [
         "extensions/vscode-arxiv-daily/src/extension.js (activate)",
-        "extensions/vscode-arxiv-daily/src/dashboard.js (updatePaperStatus)",
+        "extensions/vscode-arxiv-daily/src/paper-index.js (createPaperIndexStore, loadPaperIndex, updatePaperStatus)",
+        "extensions/vscode-arxiv-daily/src/dashboard.js (openDashboard)",
         "extensions/vscode-arxiv-daily/src/workspace.js (PAPER_INDEX_PATH)",
         "extensions/vscode-arxiv-daily/src/pipeline-commands.js (runCliTask)",
         "packages/core/src/services/paper-index.ts (PAPER_INBOX_SCHEMA_VERSION)"
@@ -620,7 +712,7 @@ svg{display:block;width:100%;height:100%;min-height:240px}
       "label": "Webview Dashboard",
       "parent": "vscode",
       "layer": "frontend",
-      "summary": "复制阅读模型并发送消息",
+      "summary": "展示阅读视图并发送状态/资源消息",
       "detail": "扩展激活命令后创建 Webview，并用本地 JavaScript model 生成 tab、搜索、统计和表格。Webview 把 setStatus 与 openResource 消息发回 extension host。",
       "evidence": [
         "extensions/vscode-arxiv-daily/src/dashboard.js (openDashboard)",
@@ -629,15 +721,15 @@ svg{display:block;width:100%;height:100%;min-height:240px}
     },
     {
       "id": "vscode.index",
-      "label": "固定路径索引读写",
+      "label": "共享 PaperIndexStore 读写",
       "parent": "vscode",
       "layer": "frontend",
-      "summary": "直接 JSON read-modify-write",
-      "detail": "Companion 通过 VS Code workspace.fs 读取和覆盖固定索引文件。它没有构造 `PaperIndexStore`，也没有把 v4 paperKey 作为写入 lookup key。",
+      "summary": "复用 Core PaperIndexStore 与跨进程锁",
+      "detail": "Companion 在本地文件夹工作区中实例化 `NodeStorageAdapter` 与 Core `PaperIndexStore`（固定默认输出布局 `arxiv-daily/.index/papers.json`），所有读取和状态更新均走同一进程内队列与 `NodeFileLock` 跨进程锁，接受 `paperKey` 或 bare arXiv ID，并拒绝覆盖损坏或更新 schema 的文件。",
       "evidence": [
-        "extensions/vscode-arxiv-daily/src/dashboard.js (loadPaperIndex)",
-        "extensions/vscode-arxiv-daily/src/dashboard.js (updatePaperStatus)",
-        "extensions/vscode-arxiv-daily/src/workspace.js (createVsCodeStorageAdapter)"
+        "extensions/vscode-arxiv-daily/src/paper-index.js (createPaperIndexStore, loadPaperIndex, updatePaperStatus)",
+        "packages/core/src/services/paper-index.ts (PaperIndexStore)",
+        "packages/node-runtime/src/storage-adapter.ts (NodeStorageAdapter)"
       ]
     },
     {
@@ -856,7 +948,49 @@ svg{display:block;width:100%;height:100%;min-height:240px}
     {
       "from": "vscode.index",
       "to": "vault.paper-index",
-      "label": "直读直写",
+      "label": "经 PaperIndexStore 与跨进程锁读写",
+      "kind": "flow"
+    },
+    {
+      "from": "dsh",
+      "to": "cli.workbench",
+      "label": "启动本地工作台并嵌入侧栏",
+      "kind": "flow"
+    },
+    {
+      "from": "cli.command",
+      "to": "cli.workbench",
+      "label": "arxiv-daily ui 启动工作台",
+      "kind": "flow"
+    },
+    {
+      "from": "cli.workbench",
+      "to": "core",
+      "label": "复用阅读、设置与文献库工作流",
+      "kind": "flow"
+    },
+    {
+      "from": "core.library",
+      "to": "vault.library",
+      "label": "读写目录、标题摘要索引与提案",
+      "kind": "flow"
+    },
+    {
+      "from": "core.library",
+      "to": "external.arxiv",
+      "label": "元数据识别与标题检索",
+      "kind": "flow"
+    },
+    {
+      "from": "core.library",
+      "to": "external.llm",
+      "label": "方向组织与新论文重扫",
+      "kind": "flow"
+    },
+    {
+      "from": "core.daily",
+      "to": "vault.run-control.decisions",
+      "label": "记录筛选决定",
       "kind": "flow"
     },
     {
@@ -937,7 +1071,7 @@ svg{display:block;width:100%;height:100%;min-height:240px}
       "blocks": [
         {
           "type": "p",
-          "text": "真正会启动的只有四类东西：Obsidian 插件、一次性 Node CLI、VS Code 扩展和 Cloudflare Relay。共享 Core 与 node-runtime 只是被这些入口加载的代码库，不会自己启动进程。"
+          "text": "真正会启动的有五类入口：Obsidian 插件、Node CLI（含本地阅读工作台 arxiv-daily ui）、DSH 集成插件、VS Code Companion 扩展和 Cloudflare Relay。共享 Core 与 node-runtime 只是被这些入口加载的代码库，不会自己启动进程。"
         },
         {
           "type": "heading",
@@ -955,20 +1089,26 @@ svg{display:block;width:100%;height:100%;min-height:240px}
             [
               "Obsidian 插件 / Host",
               "Obsidian 加载插件；只在应用打开期间驻留",
-              "TypeScript bundle + Obsidian API",
-              "组装 Core、提供 UI/命令/设置；启用后运行进程内 Scheduler"
+              "TypeScript bundle + Obsidian API + 内置 transformers.js",
+              "组装 Core、提供 UI/命令/设置与个人文献库；启用后运行进程内 Scheduler"
             ],
             [
-              "CLI / 一次性 Host",
-              "用户、VS Code 或 OS cron 启动；命令结束后退出",
-              "Node.js >=20.19.0，CJS CLI bundle",
-              "读取 TOML；run 和 email test/verify 会组装 Core，init、update、schedule、data、email status 在入口直接处理"
+              "CLI / Host 与阅读工作台",
+              "用户、VS Code、DSH 或 OS cron 启动；命令行任务结束后退出，`arxiv-daily ui` 服务至停止",
+              "Node.js >=20.19.0，CJS CLI bundle + 本地 127.0.0.1 HTTP/Web UI",
+              "读取 TOML；run/library/email 组装 Core；ui 提供浏览器阅读工作台、设置、个人文献库与方向审核"
+            ],
+            [
+              "DSH 集成插件",
+              "DeepSeek Harness 加载扩展并在侧栏打开 arxiv-daily",
+              "DSH 插件 API + 本地 `arxiv-daily ui` 子进程（Node >=22.19.0）",
+              "复用 CLI 配置与共享 Vault，在 DSH 侧栏中嵌入同一个完整阅读工作台"
             ],
             [
               "VS Code Companion",
               "用户执行扩展命令时激活",
-              "JavaScript extension host + Webview + Task API",
-              "显示独立 Dashboard，直接访问索引，并启动 CLI 子进程"
+              "esbuild bundle（内联 Core + node-runtime）+ Webview + Task API",
+              "显示独立 Dashboard，经 Core PaperIndexStore 与跨进程锁读写索引，并启动 CLI 子进程"
             ],
             [
               "官方邮件 Relay",
@@ -978,15 +1118,15 @@ svg{display:block;width:100%;height:100%;min-height:240px}
             ],
             [
               "共享业务 Core",
-              "由 Plugin/CLI 在各自进程内 import",
+              "由 Plugin/CLI（及 Companion 索引读写）在各自进程内 import",
               "TypeScript ES2022 library",
-              "实现日报、论文、阅读、索引、状态和投递规则；不是独立进程"
+              "实现日报、论文总结、个人文献库、阅读、设置、索引、状态和投递规则；不是独立进程"
             ],
             [
               "Node 宿主适配库",
-              "由 CLI 加载；Plugin 复用受限的文件能力入口",
+              "由 CLI（及 Companion）加载；Plugin 复用受限的文件能力入口",
               "Node fs/fetch、linkedom、Node-API v8 + C++17",
-              "实现六类宿主能力；不是 daemon 或独立产品"
+              "实现六类宿主能力、只读文献库边界与跨进程锁；不是 daemon 或独立产品"
             ]
           ]
         },
@@ -1075,16 +1215,28 @@ svg{display:block;width:100%;height:100%;min-height:240px}
               "下载失败不改变阅读状态"
             ],
             [
-              "papers.json (schema v4)",
-              "Core PaperIndexStore 与 VS Code Companion 写；多个界面读",
-              "混合存储：status/priority/projects 等是用户状态；dailyReports/summary/paperPath 等是可对账的生成字段，整文件不能无损重建",
-              "Core 在本机跨进程锁内执行完整 mutation，并保留主文件校验和备份恢复；Companion 仍直接覆盖 JSON"
+              "papers.json (schema v5)",
+              "Obsidian、CLI（含工作台）与 VS Code Companion 均通过 Core PaperIndexStore 读写",
+              "混合存储：status/priority/projects 等是用户状态；dailyReports/summary（含 sourceSections）/paperPath 等是可对账的生成字段，整文件不能无损重建",
+              "三端共用本机跨进程锁执行完整 mutation，并保留主文件校验和备份恢复；Companion 额外通过 inspect().recoveredFromBackup 拒绝覆盖损坏或新版本索引"
+            ],
+            [
+              "个人文献库数据（catalog / title-abstract KB / proposal v6）",
+              "Plugin、CLI 与工作台的 LibraryWorkflow 读写",
+              "catalog 与标题摘要索引可由只读 PDF 目录重建；proposal v6 记录候选主题/方向、覆盖证据与已计入集合（接受后方向写入设置，不保留库证据）",
+              "单篇提取或嵌入失败按论文隔离并重试；建索引先提交 manifest 再清理旧文档，取消时保留原可读索引"
             ],
             [
               "run-state.json",
               "Scheduler/StateStore 写读",
               "每个日期的权威运行状态和尝试次数；状态区分可重试失败与永久失败",
-              "写入失败时 Scheduler 不把运行当作完成；重启时超过 1 小时仍 running 的日期会被标为永久失败"
+              "写入失败时 Scheduler 不把运行当作完成；跨进程持锁发现残留 running（或无跨进程锁时超过 1 小时）回收为 failed_transient，达到 10 次后升级为 failed_permanent"
+            ],
+            [
+              "filter-decisions/",
+              "Daily Pipeline 在日报提交或无匹配完成后写入",
+              "紧凑筛选决定记录（保留 180 天，不含摘要原文），用于筛选质量评估，永不作缓存复用",
+              "按日期独立存储与清理，不阻断或替代 filter checkpoints"
             ],
             [
               "run-history.jsonl",
@@ -1281,9 +1433,9 @@ svg{display:block;width:100%;height:100%;min-height:240px}
               "后续 tick 或 retry 可以再次提交；进程重启后不会保留这份内存 pending"
             ],
             [
-              "启动发现 running 超过 1 小时",
-              "StateStore 将该日期标记为永久失败",
-              "普通调度跳过；需要显式 force/retry 才会再次运行"
+              "发现残留的 running 状态",
+              "持跨进程锁时立即回收（无跨进程锁时超 1 小时回收）为 failed_transient；已达 10 次上限则升级为 failed_permanent",
+              "定时 tick 按退避重试，手动/强制运行可立即执行"
             ]
           ]
         },
@@ -1380,8 +1532,13 @@ svg{display:block;width:100%;height:100%;min-height:240px}
             ],
             [
               "VS Code Companion",
-              "独立 build、tests、smoke、vsce package",
-              "生成 Runner 临时 VSIX；当前 workflow 不发布 Marketplace"
+              "独立 esbuild 打包（内联 Core 与 node-runtime）、tests、smoke、vsce package",
+              "生成 Runner 临时 VSIX（含 out/extension.js）；当前 workflow 不发布 Marketplace"
+            ],
+            [
+              "DSH 集成插件",
+              "独立 build（打包 CLI 工作台与原生模块）、tests 与打包校验（dsh-plugin.yml / publish-dsh-plugin.yml）",
+              "按独立版本发布到 npm（dsh-arxiv-daily）"
             ],
             [
               "原生六平台矩阵",
@@ -1407,9 +1564,9 @@ svg{display:block;width:100%;height:100%;min-height:240px}
           ],
           "rows": [
             [
-              "Companion → CLI",
-              "contracts/companion-cli-commands.json 与 CLI 参数测试",
-              "Companion workflow 没有把 papers.json 的 schema/key 纳入兼容性输入"
+              "Companion → CLI 与索引",
+              "contracts/companion-cli-commands.json、CLI 参数测试，以及内联 Core PaperIndexStore 集成测试",
+              "Companion 仍假设默认输出布局（arxiv-daily/.index/papers.json），不跟随自定义 dailyDir/papersDir"
             ],
             [
               "Core → Relay",
@@ -1552,10 +1709,16 @@ svg{display:block;width:100%;height:100%;min-height:240px}
               "应按敏感 Vault 数据保护；泄露会暴露研究内容，不能把归档当公开产物"
             ],
             [
+              "个人文献库只读边界与授权",
+              "ScopedLibrarySource + 授权披露指纹（ADR 0005 / 0008 / 0013）",
+              "仅只读访问选定目录（拒绝符号链接，单文件 ≤25 MiB）；仅发送标题与摘要到显式授权的端点，目录或端点变更自动失效",
+              "未授权时仍可本地预览文件清单与浏览已有目录，绝不静默上传 PDF 内容"
+            ],
+            [
               "VS Code 索引写入",
-              "Companion dashboard.js",
-              "固定路径、bare-ID lookup 和普通 read-modify-write 绕过 Core v4 key/queue/backup 语义",
-              "v4 索引上修改状态或打开资源可能报 not in papers.json；并发写入可能覆盖其他 Host 更新"
+              "Companion paper-index.js → Core PaperIndexStore + NodeFileLock",
+              "通过 Core 进程内队列、本机跨进程锁与主/备校验执行状态更新，并通过 inspect().recoveredFromBackup 拒绝覆盖损坏或新版本索引",
+              "与 Obsidian / CLI 并发写入不会互相覆盖；遇到损坏或更高版本 papers.json 时明确报错并保留原文件"
             ]
           ]
         },

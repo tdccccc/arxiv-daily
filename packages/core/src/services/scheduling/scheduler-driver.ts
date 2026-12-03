@@ -25,7 +25,7 @@ import { clearRepeatingTimer, setRepeatingTimer } from "../../utils/timers";
 import { lookbackDateStrings, todayDateString } from "./date-selector";
 import { LOOKBACK_DAYS } from "./constants";
 import type { HistoryRecorder } from "./history-recorder";
-import { checkTickGate } from "./run-gate";
+import { checkTickGate, shouldBackoffTransient } from "./run-gate";
 import type { TimeGate } from "./types";
 
 export interface SchedulerRunOptions {
@@ -193,12 +193,17 @@ export class SchedulerDriver {
       return;
     }
 
-    // Today's report is already generated (or finalized). Stay idle for the
-    // remainder of the run window to avoid re-querying arxiv on every tick,
-    // but still finalize any in-memory completion candidates from prior dates.
+    const weekdayDates = dateStrings.filter(
+      (date, index): date is string =>
+        Boolean(date) && !isWeekendDate(daysBefore(todayObj, index, tz), tz),
+    );
+
+    // Every weekday in the 5-day lookback window is already settled (done or
+    // waiting on transient retry backoff). Stay idle without polling arXiv,
+    // while still finalizing any in-memory completion candidates.
     if (
-      this.store().isDone(today) &&
-      (await this.confirmDurablyDone(today))
+      this.isLookbackSettled(weekdayDates, this.store(), now, s.schedule.tickIntervalMin) &&
+      (await this.confirmDurablySettled(today, weekdayDates, now, s.schedule.tickIntervalMin))
     ) {
       await this.retryPendingCompletions(pendingRetryDates, now);
       this.safeEffect(() => this.progress.setIdle(this.latestCompleted()));
@@ -1113,17 +1118,38 @@ export class SchedulerDriver {
     return pending.result;
   }
 
-  private async confirmDurablyDone(date: string): Promise<boolean> {
+  private isLookbackSettled(
+    weekdayDates: readonly string[],
+    store: StateStore,
+    now: Date,
+    tickIntervalMin: number,
+  ): boolean {
+    return weekdayDates.every((date) => {
+      if (store.isDone(date)) return true;
+      const entry = store.get(date);
+      if (entry.status === "failed_transient") {
+        return shouldBackoffTransient(date, store, tickIntervalMin, now);
+      }
+      return false;
+    });
+  }
+
+  private async confirmDurablySettled(
+    lockKey: string,
+    weekdayDates: readonly string[],
+    now: Date,
+    tickIntervalMin: number,
+  ): Promise<boolean> {
     const store = this.store();
     this.activeWork += 1;
     try {
-      const confirmed = await this.deps.lock.withLock(date, async () => {
+      const confirmed = await this.deps.lock.withLock(lockKey, async () => {
         try {
           await store.loadAuthoritative();
         } catch {
           return false;
         }
-        return store.isDone(date);
+        return this.isLookbackSettled(weekdayDates, store, now, tickIntervalMin);
       });
       return confirmed ?? false;
     } finally {

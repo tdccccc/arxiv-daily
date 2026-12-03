@@ -204,4 +204,49 @@ describe("loopback sidecar document parser", () => {
     )).rejects.toMatchObject({ name: "AbortError" });
     expect(fallback.parse).not.toHaveBeenCalled();
   });
+
+  it("passes X-Max-Pages and bounds returned blocks when maxPages is specified", async () => {
+    const fixture = http([
+      {
+        status: 200,
+        headers: {},
+        bodyText: JSON.stringify({
+          protocolVersion: 1,
+          parser,
+          capabilities: ["page-text", "document-structure"],
+          maxRequestBytes: 1_000,
+          maxResponseBytes: 4_000,
+        }),
+      },
+      {
+        status: 200,
+        headers: {},
+        bodyText: JSON.stringify({
+          protocolVersion: 1,
+          parser,
+          document: {
+            mediaType: "application/pdf",
+            blocks: [
+              { kind: "paragraph", text: "Page 1", locator: { page: 1 } },
+              { kind: "paragraph", text: "Page 2", locator: { page: 2 } },
+              { kind: "paragraph", text: "Page 3", locator: { page: 3 } },
+            ],
+          },
+        }),
+      },
+    ]);
+    const sidecar = await probeLoopbackSidecarParser({
+      http: fixture.client,
+      capabilitiesUrl: "http://127.0.0.1:5001/v1/capabilities",
+      parseUrl: "http://127.0.0.1:5001/v1/parse",
+    });
+
+    const empty = await sidecar.parse(new Uint8Array([1]), { maxPages: 0 });
+    expect(empty.blocks).toEqual([]);
+    expect(fixture.requests).toHaveLength(1);
+
+    const bounded = await sidecar.parse(new Uint8Array([1]), { maxPages: 2 });
+    expect(fixture.requests[1]?.headers).toMatchObject({ "X-Max-Pages": "2" });
+    expect(bounded.blocks.map((block) => block.locator.page)).toEqual([1, 2]);
+  });
 });

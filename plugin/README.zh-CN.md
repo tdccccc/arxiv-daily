@@ -4,17 +4,17 @@
 
 跟踪研究方向，筛选 arXiv 新论文，在 Vault 内把日报和论文总结沉淀为本地 Markdown。
 
-本插件是 [arXiv Daily](../README.md) 项目的一部分；不使用 Obsidian 时，同样的发现与阅读流程可通过 [CLI 与浏览器工作台](../apps/cli/README.md) 使用。
+本插件是 [arXiv Daily](../README.md) 项目的一部分；不使用 Obsidian 时，同样的发现与阅读流程可通过 [CLI 与浏览器工作台](../apps/cli/README.zh-CN.md) 使用。
 
 ## 功能
 
 - **过滤信息过载** — 只保留匹配研究主题中具体方向的论文
 - **生成日报** — 默认每天最多 20 篇，按主题分组，每篇附结构化短摘要
 - **论文总结** — 按需生成更长的单篇总结，可按比例自动生成，也可按 arXiv ID 手动生成
-- **Dashboard** — 日报日历、Starred/All 标签、本地相关性搜索、筛选项，以及行内操作（打开论文笔记、日报、arXiv 页面、PDF）
+- **Dashboard** — 日报日历、Starred/All 标签、本地相关性搜索、筛选项，以及行内操作（打开论文总结、日报、arXiv 页面、PDF）
 - **相似论文** — 对已索引论文进行本地离线词法匹配，查询时不发网络或模型请求
 - **个人文献库（可选）** — 接入自己的 PDF；推荐的主题/方向需审核并明确接受后才会影响筛选
-- **定时运行** — Obsidian 打开时由内置轮询调度；长期在线的机器可用 [CLI](../apps/cli/README.md) 配合 cron
+- **定时运行** — Obsidian 打开时由内置轮询调度；长期在线的机器可用 [CLI](../apps/cli/README.zh-CN.md) 配合 cron
 - **可选邮件** — 日报成功后发一封简短摘要，可用自己的 Resend 密钥，或使用官方代发 Beta
 - **配置校验** — 定时和手动运行都会校验配置；API 密钥在设置页中默认遮蔽（可点按钮显示），保存在 Vault 插件目录里的插件数据文件 `data.json` 中
 
@@ -61,7 +61,7 @@
 | `Summarize by paper ID…` | 为某个 arXiv ID 写入一份论文总结 |
 | `Set paper mark…` | 将某篇论文标记为 Unmarked / Watch / Highlight / Saved / Ignored |
 | `Create paper note…` | 为已索引论文创建一份简易笔记 |
-| `Mark current paper as <mark>` | 设置当前打开论文笔记的标记 |
+| `Mark current paper as <mark>` | 设置当前打开论文总结的标记 |
 | `Open today's daily report` | 打开当天日报 |
 | `Open reading dashboard` | 打开 Dashboard 视图 |
 | `Send test email` | 用当前邮件设置发送一封测试邮件 |
@@ -69,7 +69,7 @@
 | `Show run history` | 显示完整运行历史 |
 | `Show diagnostics` | 显示可复制的本地诊断报告（不含 API 密钥） |
 
-个人文献库还有一组专用命令（审核/接受推荐方向、预览/扫描/重载目录、索引与搜索全文、清理旧的搜索索引、诊断全文运行环境）——详见[新手教程](../docs/getting-started.zh-CN.md)。
+个人文献库还有一组专用命令（审核/接受推荐方向、预览/扫描/重载目录、索引与搜索标题和摘要、清理旧的搜索索引、诊断文献库检索运行环境）——详见[新手教程](../docs/getting-started.zh-CN.md#可选个人文献库)。
 
 手动运行会先校验配置：`Run today`、`Run all pending`、`Run for date…` 需要有效的 LLM 配置和至少一个主题；`Summarize by paper ID…` 只需要有效的 LLM 配置。
 
@@ -81,7 +81,7 @@
 
 内置的单一轮询循环（默认每 20 分钟一次）**仅在 Obsidian 打开时**运行：它会遍历回溯窗口，跳过已完成/已跳过/周末/尚未到时间的日期，运行其余日期。如果今天的日报还没有结果，开启定时时会询问是运行今天、跳过今天，还是取消；如果今天已经有结果，则直接开启。
 
-需要在无人值守、长期在线的机器上运行时，请改用 [CLI](../apps/cli/README.md) 配合 cron。
+需要在无人值守、长期在线的机器上运行时，请改用 [CLI](../apps/cli/README.zh-CN.md) 配合 cron。
 
 ## 设置概览
 
@@ -90,11 +90,11 @@
 | **Enable** | 开启或关闭内置定时 |
 | **LLM** | API base URL、API 密钥、模型、推理强度 |
 | **arXiv categories** | 要拉取的 arXiv 分类 |
-| **Research topics** | 主题卡片（名称、标签、描述、方向、是否生成详细总结）和模板 |
+| **Research topics** | 主题卡片（名称、方向、是否生成详细总结；快速模板仅在旧版设置页可选提供） |
 | **Automatic detail notes** | 自动生成较长论文总结的频率（Fewer / Recommended / More） |
 | **Timezone** | 日报和定时以哪个时区判断“今天” |
 | **Output & schedule** | 每日论文上限、日报文件夹、论文总结文件夹、链接样式、总结语言、运行时间窗口、检查间隔（分钟） |
-| **Personal library** | 文献库（选择文件夹、建立索引、撤销授权）、来自文献库的主题（审核推荐方向）、Embedding（本地或远程）、更好的 PDF 解析器（可选的本地 sidecar） |
+| **Personal library** | 文献库（选择文件夹、建立索引、撤销授权）、来自文献库的主题（审核推荐方向）、Embedding（本地或远程） |
 | **Email delivery** | 发送方式、你的邮箱、验证码、Resend API 密钥、发件邮箱、发件人名称、发送测试邮件、每日自动发送 |
 | **Advanced** | 日志级别 |
 | **Help & feedback** | 预填内容的缺陷报告和功能请求 Issue、文档、代码仓库 |

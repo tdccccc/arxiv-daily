@@ -19,7 +19,7 @@ Rules:
 - Return exactly one record for every candidate ID, with no missing, duplicate, or additional IDs.
 - Preserve each candidate ID exactly.
 - score must be a finite JSON integer from 0 through 100.
-- reason must be a concise, non-empty explanation grounded in the supplied title, abstract, research directions, and full-text excerpt.
+- reason must be a concise, non-empty explanation of at most 500 characters grounded in the supplied title, abstract, research directions, and full-text excerpt.
 - Do not add keys, commentary, markdown fences, or text outside the JSON object.
 
 {{injectionGuard}}

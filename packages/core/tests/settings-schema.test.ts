@@ -50,3 +50,13 @@ it('retains existing custom reasoning options safely and shares topic editor fie
  expect(getTopicSettingFields().map(field=>[field.key,field.control])).toEqual([['name','text'],['directions','textarea'],['detail','checkbox']]);
  expect(runWindowTimeOptions('08:07')).toHaveLength(97);
 });
+
+it('keeps shared business setting descriptions host-neutral', () => {
+ const allFields = getBusinessSettingsSections({}, { includeHidden: true })
+  .flatMap(section => section.type === 'group' ? section.items : [section.field]);
+ for (const field of allFields) {
+  expect(field.description, field.id).not.toMatch(/\bthe plugin\b/i);
+ }
+ expect(getBusinessSetting('detailProfile').description).toContain('How often arXiv Daily writes');
+ expect(getBusinessSetting('tickInterval').description).toContain('How often arXiv Daily looks for');
+});

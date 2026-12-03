@@ -1,4 +1,4 @@
-import type { LlmClient } from "../llm/client";
+import { isLlmContentBlockedError, type LlmClient } from "../llm/client";
 import type { MetricsObserver } from "../metrics/generation";
 import injectionGuardEn from "../prompts/injection-guard.en.md";
 import detailSelectorSystemTemplate from "../prompts/detail-selector.system.md";
@@ -13,6 +13,17 @@ import { normalizeTopicDirectionHits } from "./topic-direction-hits";
 
 export const DETAIL_SELECTOR_FULL_TEXT_CHAR_LIMIT = 12_000;
 export const DETAIL_SELECTOR_REASON_CHAR_LIMIT = 500;
+/**
+ * Maximum rendered candidate text sent in one detail-selector request.
+ * Sized so an ordinary day stays one request while large `maxDailyPapers` days
+ * with full-text excerpts split safely below model context limits.
+ */
+export const DETAIL_SELECTOR_BATCH_CHAR_BUDGET = 100_000;
+/**
+ * Most single candidates a selection run may set aside on content-safety
+ * refusals before treating the refusal as prompt-wide rather than per-paper.
+ */
+const DETAIL_SELECTOR_MAX_REFUSED_PAPERS = 8;
 /** The first answer plus one re-ask that names the broken rule; a third would repeat the whole request yet again. */
 export const DETAIL_SELECTOR_ANSWER_ATTEMPTS = 2;
 
@@ -54,10 +65,46 @@ interface DetailCandidate {
   topic: Topic;
 }
 
+interface PreparedDetailCandidate {
+  candidate: DetailCandidate;
+  block: string;
+}
+
+interface RefusedCandidates {
+  candidates: DetailCandidate[];
+  first?: Error;
+}
+
+type BatchEvaluationResult =
+  | { ok: true; evaluations: DetailSelectionEvaluation[] }
+  | { ok: false; skippedReason: string };
+
 const EMPTY_RESULT: DetailSelectionResult = {
   evaluations: [],
   selected: [],
 };
+
+/** Split prepared candidates in order into batches within `budget` (never empty, never reordered). */
+function splitCandidateBatches(
+  prepared: readonly PreparedDetailCandidate[],
+  budget = DETAIL_SELECTOR_BATCH_CHAR_BUDGET,
+): PreparedDetailCandidate[][] {
+  const batches: PreparedDetailCandidate[][] = [];
+  let current: PreparedDetailCandidate[] = [];
+  let size = 0;
+  for (const item of prepared) {
+    const cost = item.block.length + 1;
+    if (current.length > 0 && size + cost > budget) {
+      batches.push(current);
+      current = [];
+      size = 0;
+    }
+    current.push(item);
+    size += cost;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
 
 export function buildDetailSelectorSystemPrompt(): string {
   return renderPrompt(detailSelectorSystemTemplate, {
@@ -109,12 +156,57 @@ export async function selectDetailPapers(
     candidateIds.add(paper.id);
   }
 
-  const userContent = buildCandidateContent(candidates);
-  deps.logger.info(
-    `detail-selector: sending ${candidates.length} candidates to LLM for scoring`,
-  );
+  const prepared = candidates.map((candidate) => ({
+    candidate,
+    block: buildCandidateBlock(candidate),
+  }));
+  const batches = splitCandidateBatches(prepared);
+  if (batches.length > 1) {
+    deps.logger.info(
+      `detail-selector: ${candidates.length} candidates exceed one request, scoring in ${batches.length} batches`,
+    );
+  }
 
   const systemPrompt = buildDetailSelectorSystemPrompt();
+  const refused: RefusedCandidates = { candidates: [] };
+  const allEvaluations: DetailSelectionEvaluation[] = [];
+
+  for (const [index, batch] of batches.entries()) {
+    const label = batches.length > 1 ? ` batch=${index + 1}/${batches.length}` : "";
+    deps.logger.info(
+      `detail-selector: sending ${batch.length} candidates to LLM for scoring${label}`,
+    );
+    const batchResult = await evaluateCandidateBatch(batch, systemPrompt, deps, refused);
+    if (!batchResult.ok) return skippedResult(batchResult.skippedReason);
+    allEvaluations.push(...batchResult.evaluations);
+  }
+
+  if (refused.candidates.length === candidates.length) {
+    deps.logger.warn("detail-selector: LLM call failed; selecting no papers", refused.first);
+    return skippedResult(
+      `the model provider refused the note-selection request (${errorMessage(refused.first)})`,
+    );
+  }
+  if (refused.candidates.length > 0) {
+    deps.logger.warn(
+      `detail-selector: the model provider refused ${refused.candidates.length} candidate(s), set aside: ${
+        refused.candidates.map(({ paper }) => paper.id).join(", ")
+      }`,
+    );
+  }
+
+  return chooseSelected(allEvaluations, candidates, policy, deps.logger);
+}
+
+async function evaluateCandidateBatch(
+  batch: readonly PreparedDetailCandidate[],
+  systemPrompt: string,
+  deps: DetailSelectorDeps,
+  refused: RefusedCandidates,
+): Promise<BatchEvaluationResult> {
+  throwIfCancelled(deps.signal);
+  const userContent = buildCandidateContent(batch);
+  const batchIds = new Set(batch.map(({ candidate }) => candidate.paper.id));
   let userTurn = userContent;
   for (let attempt = 1; ; attempt += 1) {
     let raw: string;
@@ -128,22 +220,49 @@ export async function selectDetailPapers(
       );
     } catch (error) {
       if (isCancellationError(error)) throw error;
+      if (isLlmContentBlockedError(error)) {
+        refused.first ??= error;
+        if (batch.length === 1) {
+          refused.candidates.push(batch[0]!.candidate);
+          if (refused.candidates.length > DETAIL_SELECTOR_MAX_REFUSED_PAPERS) {
+            deps.logger.warn("detail-selector: LLM call failed; selecting no papers", refused.first);
+            return {
+              ok: false,
+              skippedReason: `the model provider refused the note-selection request (${errorMessage(refused.first)})`,
+            };
+          }
+          return { ok: true, evaluations: [] };
+        }
+        deps.logger.warn(
+          `detail-selector: the model provider refused a request of ${batch.length} candidates; narrowing down the cause`,
+        );
+        const middle = Math.ceil(batch.length / 2);
+        const evaluations: DetailSelectionEvaluation[] = [];
+        for (const half of [batch.slice(0, middle), batch.slice(middle)]) {
+          const halfResult = await evaluateCandidateBatch(half, systemPrompt, deps, refused);
+          if (!halfResult.ok) return halfResult;
+          evaluations.push(...halfResult.evaluations);
+        }
+        return { ok: true, evaluations };
+      }
       deps.logger.warn("detail-selector: LLM call failed; selecting no papers", error);
-      return skippedResult(
-        `the model could not be reached for the note selection (${errorMessage(error)})`,
-      );
+      return {
+        ok: false,
+        skippedReason: `the model could not be reached for the note selection (${errorMessage(error)})`,
+      };
     }
     throwIfCancelled(deps.signal);
 
-    const evaluations = parseEvaluations(unwrapSingleCodeFence(raw), candidateIds);
-    if (evaluations.ok) return chooseSelected(evaluations.value, candidates, policy, deps.logger);
+    const evaluations = parseEvaluations(unwrapSingleCodeFence(raw), batchIds);
+    if (evaluations.ok) return { ok: true, evaluations: evaluations.value };
     if (attempt >= DETAIL_SELECTOR_ANSWER_ATTEMPTS) {
       deps.logger.warn(
         `detail-selector: invalid LLM response (${evaluations.reason}); selecting no papers`,
       );
-      return skippedResult(
-        `the model's note-selection answer failed validation ${attempt} times (${evaluations.reason})`,
-      );
+      return {
+        ok: false,
+        skippedReason: `the model's note-selection answer failed validation ${attempt} times (${evaluations.reason})`,
+      };
     }
     deps.logger.warn(
       `detail-selector: invalid LLM response (${evaluations.reason}); asking once more`,
@@ -161,7 +280,9 @@ function chooseSelected(
   logger: Logger,
 ): DetailSelectionResult {
   const byId = new Map(evaluations.map((evaluation) => [evaluation.id, evaluation]));
-  const inputOrdered = candidates.map(({ paper }) => byId.get(paper.id)!);
+  const inputOrdered = candidates
+    .map(({ paper }) => byId.get(paper.id))
+    .filter((evaluation): evaluation is DetailSelectionEvaluation => evaluation !== undefined);
   const eligible = inputOrdered
     .filter((evaluation) => evaluation.score >= policy.normalThreshold)
     .sort(compareEvaluations);
@@ -179,29 +300,33 @@ function chooseSelected(
 function correctionGuidance(reason: string): string {
   return `The previous reply failed validation: ${reason}. Reply again with exactly one JSON object `
     + `{"papers":[{"id":"…","score":0,"reason":"…"}]} that has one record per candidate ID, integer `
-    + "scores from 0 to 100, no markdown fences and no text outside the JSON object.";
+    + `scores from 0 to 100, non-empty reason strings of at most ${DETAIL_SELECTOR_REASON_CHAR_LIMIT} characters, `
+    + "no markdown fences and no text outside the JSON object.";
 }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error && error.message ? error.message : String(error);
 }
 
-function buildCandidateContent(candidates: readonly DetailCandidate[]): string {
-  const blocks = candidates.map(({ paper, topic }) => {
-    const fullText = paper.fullSections!.trim().slice(0, DETAIL_SELECTOR_FULL_TEXT_CHAR_LIMIT);
-    const directions = scoringDirections(paper, topic)
-      .map((text) => `- ${escapePaperDataFence(text)}`).join("\n");
-    return [
-      "---",
-      `ID: ${escapePaperDataFence(paper.id)}`,
-      `Title: ${escapePaperDataFence(paper.title)}`,
-      `Abstract: ${escapePaperDataFence(paper.abstract)}`,
-      `Topic tag: ${escapePaperDataFence(topic.tag)}`,
-      `Research directions:\n${directions}`,
-      `Key full-text excerpt:\n${escapePaperDataFence(fullText)}`,
-    ].join("\n");
-  });
-  return `Score every candidate below.\n\n<paper_data>\n${blocks.join("\n")}\n</paper_data>`;
+function buildCandidateBlock({ paper, topic }: DetailCandidate): string {
+  const fullText = paper.fullSections!.trim().slice(0, DETAIL_SELECTOR_FULL_TEXT_CHAR_LIMIT);
+  const directions = scoringDirections(paper, topic)
+    .map((text) => `- ${escapePaperDataFence(text)}`).join("\n");
+  return [
+    "---",
+    `ID: ${escapePaperDataFence(paper.id)}`,
+    `Title: ${escapePaperDataFence(paper.title)}`,
+    `Abstract: ${escapePaperDataFence(paper.abstract)}`,
+    `Topic tag: ${escapePaperDataFence(topic.tag)}`,
+    `Research directions:\n${directions}`,
+    `Key full-text excerpt:\n${escapePaperDataFence(fullText)}`,
+  ].join("\n");
+}
+
+function buildCandidateContent(candidates: readonly PreparedDetailCandidate[]): string {
+  return `Score every candidate below.\n\n<paper_data>\n${
+    candidates.map(({ block }) => block).join("\n")
+  }\n</paper_data>`;
 }
 
 function scoringDirections(paper: DailyPaperWithContent, topic: Topic): string[] {

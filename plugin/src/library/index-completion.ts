@@ -62,7 +62,7 @@ export function describeFullTextIndexCompletion(
   if (summary.outcomes.length === 0 && context) {
     if (context.totalFiles === 0) {
       return "no PDFs found in the personal library folder. Add PDFs to the folder, "
-        + "then use Scan library before building the index again.";
+        + "then use Scan personal library folder (rebuild catalog) before building the index again.";
     }
     return "found files in the personal library folder, but none of them could be read as paper "
       + "text (unsupported file types or unreadable PDFs). Nothing is searchable yet.";

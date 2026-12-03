@@ -14,6 +14,11 @@ import type { WorkbenchPaper, WorkbenchPaperList, PaperScope } from "../papers";
 import { scopes, marks, paperRows, dayHeading, overview, scientificInline } from "./papers";
 import { h, svg } from "./dom";
 import { appendMarkdownNodes } from "./markdown-dom";
+import { headingSlug } from "../markdown";
+
+const DEFAULT_FONT_SIZE = 17;
+const MIN_FONT_SIZE = 14;
+const MAX_FONT_SIZE = 22;
 
 export interface WorkbenchClientOptions {
   fetch?: typeof fetch;
@@ -59,6 +64,7 @@ export function mountWorkbench(root: HTMLElement, options: WorkbenchClientOption
   let restoreScroll: MutationObserver | undefined;
   let appearance: UiAppearancePreferences = options.appearance ?? { ...DEFAULT_UI_APPEARANCE, language: getUiLanguage() };
   const navigation = { session: `${Date.now()}-${Math.random()}`, index: 0, end: 0, scrolls: new Map<number, number>(), pending: false };
+  const fontState: ReadingFontState = { size: DEFAULT_FONT_SIZE, revision: 0 };
   function render(next: UiAppearancePreferences, reopenSettings = false) {
     if (disposed) return;
     const scroll = root.querySelector<HTMLElement>('.reading-pane')?.scrollTop ?? 0;
@@ -67,7 +73,7 @@ export function mountWorkbench(root: HTMLElement, options: WorkbenchClientOption
     appearance = next; setUiLanguage(next.language);
     document.documentElement.lang = next.language === 'zh' ? 'zh-CN' : 'en';
     document.title = t('arxiv-daily · 阅读工作台');
-    disposeContent = mountWorkbenchContent(root, { ...options, appearance: next }, navigation, async (value, context) => {
+    disposeContent = mountWorkbenchContent(root, { ...options, appearance: next }, navigation, fontState, async (value, context) => {
       // Theme is applied live inside the dialog's own `onAppearanceSaved` (a CSS attribute flip,
       // no stale strings to fix); only a language change needs this full remount to re-localize
       // every string the main view already built.
@@ -84,17 +90,31 @@ export function mountWorkbench(root: HTMLElement, options: WorkbenchClientOption
   }
   render(appearance);
   const initialGeneration = generation;
-  if (!options.appearance) void fetcher('api/preferences', { signal: lifetime.signal }).then(async response => {
+  const initialFontRevision = fontState.revision;
+  void fetcher('api/preferences', { signal: lifetime.signal }).then(async response => {
     if (!response.ok) return;
-    const value = await response.json() as { appearance?: UiAppearancePreferences };
-    if (disposed || generation !== initialGeneration || !value.appearance || root.querySelector<HTMLFormElement>('.settings-form')?.dataset.edited === 'true') return;
-    const saved = normalizeUiAppearancePreferences(value.appearance);
-    if (saved.language !== appearance.language || saved.theme !== appearance.theme) render(saved);
+    const value = await response.json() as { appearance?: UiAppearancePreferences; fontSize?: unknown };
+    if (disposed) return;
+    if (
+      fontState.revision === initialFontRevision
+      && typeof value.fontSize === "number"
+      && Number.isInteger(value.fontSize)
+      && value.fontSize >= MIN_FONT_SIZE
+      && value.fontSize <= MAX_FONT_SIZE
+    ) {
+      fontState.size = value.fontSize;
+      root.style.setProperty("--reading-size", `${fontState.size}px`);
+    }
+    if (!options.appearance && generation === initialGeneration && value.appearance && root.querySelector<HTMLFormElement>('.settings-form')?.dataset.edited !== 'true') {
+      const saved = normalizeUiAppearancePreferences(value.appearance);
+      if (saved.language !== appearance.language || saved.theme !== appearance.theme) render(saved);
+    }
   }).catch(() => { /* Sidebar and settings provide retry UI for unavailable preferences. */ });
   return () => { disposed = true; lifetime.abort(); restoreScroll?.disconnect(); disposeContent?.(); };
 }
 
 interface ReadingNavigation { session: string; index: number; end: number; scrolls: Map<number, number>; pending: boolean }
+interface ReadingFontState { size: number; revision: number }
 
 // `history.state` is typed `any` by the DOM lib (it holds whatever a page
 // pushes), but this page only ever pushes this shape itself (see the
@@ -108,7 +128,7 @@ function workbenchHistoryState(): WorkbenchHistoryState {
   return state && typeof state === "object" ? state : {};
 }
 
-function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOptions, navigation: ReadingNavigation, onAppearanceSaved: (value: UiAppearancePreferences, context?: { reopenSettings: boolean }) => Promise<void>, startWithSettingsOpen = false): () => void {
+function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOptions, navigation: ReadingNavigation, fontState: ReadingFontState, onAppearanceSaved: (value: UiAppearancePreferences, context?: { reopenSettings: boolean }) => Promise<void>, startWithSettingsOpen = false): () => void {
   const fetcher = options.fetch ?? window.fetch.bind(window);
   const lifetime = new AbortController();
   let disposed = false;
@@ -135,12 +155,14 @@ function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOption
   let documentVersion = 0;
   let runVersion = 0;
   let currentRun: WorkbenchRun | null = null;
+  let hasPolledRun = false;
   let dismissedRun = "";
   let searchTimer: number | undefined;
   let pollTimer: number | undefined;
   let returnFocus: HTMLElement | null = null;
   let dialog: HTMLDialogElement | null = null;
-  let fontSize = Math.max(14, Math.min(22, Number(preference("font-size")) || 17));
+  let savingFontSize = false;
+  let fontSizeDirty = false;
 
   root.className = "workbench";
   root.dataset.view = "list";
@@ -149,7 +171,7 @@ function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOption
   const systemTheme = window.matchMedia?.('(prefers-color-scheme: dark)');
   const applyTheme = () => { root.dataset.theme = appearance.theme === 'system' ? (systemTheme?.matches ? 'dark' : 'light') : appearance.theme; };
   applyTheme(); systemTheme?.addEventListener?.('change', applyTheme);
-  root.style.setProperty("--reading-size", `${fontSize}px`);
+  root.style.setProperty("--reading-size", `${fontState.size}px`);
   root.replaceChildren(
     h("a", { class: "skip-link", href: "#reading-content" }, t("跳到正文")),
     h("header", { class: "app-header" },
@@ -578,7 +600,8 @@ function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOption
     let id = hash.replace(/^#/, "");
     try { id = decodeURIComponent(id); } catch { return; }
     if (id === reading.id) { root.classList.add("is-reading"); reading.focus(); return; }
-    const heading = Array.from(reading.querySelectorAll<HTMLElement>("[id]")).find(item => item.id === id);
+    const items = Array.from(reading.querySelectorAll<HTMLElement>("[id]"));
+    const heading = items.find(item => item.id === id) ?? items.find(item => item.id === headingSlug(id));
     heading?.scrollIntoView?.({ block: "start", behavior: "instant" });
   }
 
@@ -729,13 +752,19 @@ function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOption
     if (run && currentRun?.id === run.id && currentRun.status !== "running" && run.status === "running") { scheduleRunPoll(false); return; }
     if (sameRun(run, currentRun)) { scheduleRunPoll(run?.status === "running"); return; }
     const previous = currentRun;
+    const transitioned = Boolean(
+      run && run.status !== "running" && (
+        (previous?.id === run.id && previous.status === "running")
+        || (hasPolledRun && previous?.id !== run.id && run.status === "completed")
+      ),
+    );
     currentRun = run;
     root.querySelector(".settings-form")?.dispatchEvent(new CustomEvent("workbench-run", { detail: run }));
     renderRun();
     if (run) void reviewView?.handleRun(run);
     if (run?.id !== previous?.id || run?.status !== previous?.status || run?.date !== previous?.date) void calendar.refresh();
     scheduleRunPoll(run?.status === "running");
-    if (run && run.status !== "running" && previous?.id === run.id && previous.status === "running") {
+    if (transitioned) {
       if (selectedView === "library") void showLibrary(false);
       if (root.dataset.view === "list") { listScroll = reading.scrollTop; void loadList(true); }
       if (selectedKey) void openPaper(selectedKey, false, true);
@@ -747,7 +776,7 @@ function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOption
     const version = ++runVersion;
     try {
       const result = await request<{ run: WorkbenchRun | null }>("api/runs/current");
-      if (version === runVersion) acceptRun(result.run);
+      if (version === runVersion) { acceptRun(result.run); hasPolledRun = true; }
     } catch (error) { if (version === runVersion) reportConnection(error); }
   }
 
@@ -832,6 +861,18 @@ function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOption
     else { listScroll = reading.scrollTop; void loadList(true); }
   }
 
+  async function persistFontSize(): Promise<void> {
+    fontSizeDirty = true;
+    if (savingFontSize) return;
+    savingFontSize = true;
+    while (fontSizeDirty && !disposed) {
+      fontSizeDirty = false;
+      try { await request("api/preferences", { fontSize: fontState.size }); }
+      catch { /* Keep the active page font size usable even if preferences cannot be saved. */ }
+    }
+    savingFontSize = false;
+  }
+
   function click(event: MouseEvent): void {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
@@ -884,7 +925,15 @@ function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOption
     else if (action === "cancel-run") void cancelRun();
     else if (action === "generate-announced") void generateAnnounced(target.closest<HTMLElement>("[data-action]")!);
     else if (action === "dismiss-run") { dismissedRun = currentRun?.id || ""; renderRun(); }
-    else if (action === "font-up" || action === "font-down") { fontSize = Math.max(14, Math.min(22, fontSize + (action === "font-up" ? 1 : -1))); root.style.setProperty("--reading-size", `${fontSize}px`); preference("font-size", String(fontSize)); }
+    else if (action === "font-up" || action === "font-down") {
+      const next = Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, fontState.size + (action === "font-up" ? 1 : -1)));
+      if (next !== fontState.size) {
+        fontState.size = next;
+        fontState.revision += 1;
+        root.style.setProperty("--reading-size", `${fontState.size}px`);
+        void persistFontSize();
+      }
+    }
   }
 
   function input(event: Event): void {
@@ -902,8 +951,16 @@ function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOption
       const key = target.closest<HTMLElement>("[data-key]")!.dataset.key!; void saveMark(key, "status", target.value);
     }
     if (target instanceof HTMLSelectElement && target.dataset.filter) {
-      if (target.dataset.filter === "topic") topic = target.value;
-      else if (target.dataset.filter === "sort") { sort = target.value; direction = sort === "title" || sort === "priority" ? "asc" : "desc"; }
+      if (target.dataset.filter === "topic") {
+        if (target.value === topic) return;
+        topic = target.value;
+      } else if (target.dataset.filter === "sort") {
+        if (target.value === sort) return;
+        sort = target.value;
+        direction = sort === "title" || sort === "priority" ? "asc" : "desc";
+      } else {
+        return;
+      }
       offset = 0; void showList(true);
     }
     if (target instanceof HTMLInputElement && target.name === "kind") {
@@ -974,9 +1031,6 @@ function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOption
   };
 }
 
-function preference(key: string, value?: string): string | null {
-  try { if (value !== undefined) localStorage.setItem(`arxiv-daily-reader:${key}`, value); return localStorage.getItem(`arxiv-daily-reader:${key}`); } catch { return null; }
-}
 function message(error: unknown): string { return error instanceof Error ? t(error.message) : t("操作未完成，请重试。"); }
 function routeDate(): string { const date = new URL(location.href).searchParams.get("date") || ""; return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : ""; }
 

@@ -23,11 +23,17 @@ export function isValidCalendarDate(value: string): boolean {
   );
 }
 
+export function isImeComposingEvent(event: KeyboardEvent): boolean {
+  const legacyKeyCode = (event as { readonly keyCode?: number }).keyCode;
+  return event.isComposing || legacyKeyCode === 229;
+}
+
 export function bindEnterToButton(
   input: HTMLInputElement,
   button: HTMLButtonElement,
 ): void {
   input.addEventListener("keydown", (evt) => {
+    if (isImeComposingEvent(evt)) return;
     if (evt.key !== "Enter") return;
     evt.preventDefault();
     button.click();

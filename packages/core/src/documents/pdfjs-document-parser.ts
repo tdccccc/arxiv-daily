@@ -140,21 +140,25 @@ export class PdfJsDocumentParser implements DocumentParser {
   private async metadataTitle(
     doc: PdfJsDocument,
     bytes: Uint8Array,
+    signal?: AbortSignal,
   ): Promise<string | undefined> {
+    if (signal?.aborted) throwAbortError(signal);
     let title: string | undefined;
     if (doc.getMetadata) {
       try {
-        const metadata = await doc.getMetadata();
+        const metadata = await raceWithAbort(doc.getMetadata(), signal);
         title = metadata?.info?.Title?.trim() || undefined;
       } catch {
+        if (signal?.aborted) throwAbortError(signal);
         // Unreadable metadata must not fail the extraction (core validates
         // the title anyway).
       }
     }
+    if (signal?.aborted) throwAbortError(signal);
     // Obsidian's bundled pdf.js can resolve a duplicate /Title key (a
     // literal plus an indirect reference) to the wrong/empty entry, while
     // the Info dict's first literal holds the real title. Fall back to a
-    // byte-level parse of the head metadata region.
+    // byte-level parse of the head/tail metadata regions.
     return title ?? rawInfoTitle(bytes);
   }
 
@@ -213,7 +217,7 @@ export class PdfJsDocumentParser implements DocumentParser {
         layout,
       });
     }
-    const title = await this.metadataTitle(doc, bytes);
+    const title = await this.metadataTitle(doc, bytes, signal);
     return {
       mediaType: "application/pdf",
       blocks,
@@ -229,6 +233,10 @@ export class PdfJsDocumentParser implements DocumentParser {
  */
 function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(abortError(signal));
+  }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(abortError(signal));
     signal.addEventListener("abort", onAbort, { once: true });
@@ -245,41 +253,101 @@ function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>
   });
 }
 
+const RAW_INFO_REGION_BYTES = 256 * 1024;
+const MAX_RAW_LITERAL_TITLE_CHARS = 4096;
+
 /**
- * Byte-level /Title parse of the head metadata region, used when the host's
- * pdf.js resolved the Info dict's /Title to an empty or indirect entry. Reads
- * the first literal or UTF-16 hex /Title in the first 256 KiB (Info dicts
- * live at the file head) and decodes PDF string escapes.
+ * Byte-level /Title parse of the head and tail metadata regions, used when the
+ * host's pdf.js resolved the Info dict's /Title to an empty or indirect entry.
+ * Scans the first 256 KiB and last 256 KiB (non-linearized PDFs keep their Info
+ * dict at the tail), supports balanced nested parentheses in literal strings,
+ * and decodes PDF string escapes and UTF-16 hex titles.
  */
 function rawInfoTitle(bytes: Uint8Array): string | undefined {
-  const latin = new TextDecoder("iso-8859-1").decode(bytes.subarray(0, 256 * 1024));
-  const literal = latin.match(/\/Title\s*\(((?:\\.|[^()\\]){1,400})\)/i);
-  if (literal) {
-    return decodePdfStringLiteral(literal[1]!);
+  const decoder = new TextDecoder("iso-8859-1");
+  if (bytes.length <= RAW_INFO_REGION_BYTES * 2) {
+    return parseRawInfoTitleFromRegion(decoder.decode(bytes));
   }
-  const hex = latin.match(/\/Title\s*<([0-9A-Fa-f]{2,})>/i);
-  if (hex) {
-    const content = hex[1]!;
-    const utf16 = /^(?:feff|fffe)/i.test(content);
-    const out: number[] = [];
-    for (let index = 0; index + 1 < content.length; index += 2) {
-      out.push(parseInt(content.slice(index, index + 2), 16));
-    }
-    if (utf16) {
-      // Hex strings in the wild are frequently uppercase; FFFE is still a
-      // little-endian BOM.
-      const littleEndian = /^fffe/i.test(content);
-      const codeUnits: number[] = [];
-      for (let index = 2; index + 1 < out.length; index += 2) {
-        codeUnits.push(littleEndian
-          ? out[index]! | (out[index + 1]! << 8)
-          : (out[index]! << 8) | out[index + 1]!);
+  const head = decoder.decode(bytes.subarray(0, RAW_INFO_REGION_BYTES));
+  const fromHead = parseRawInfoTitleFromRegion(head);
+  if (fromHead !== undefined) return fromHead;
+  const tail = decoder.decode(bytes.subarray(bytes.length - RAW_INFO_REGION_BYTES));
+  return parseRawInfoTitleFromRegion(tail);
+}
+
+function parseRawInfoTitleFromRegion(latin: string): string | undefined {
+  const titleKeyRe = /\/Title\s*(?=[(<])/gi;
+  let match: RegExpExecArray | null;
+  while ((match = titleKeyRe.exec(latin)) !== null) {
+    const pos = match.index + match[0].length;
+    const ch = latin[pos];
+    if (ch === "(") {
+      const raw = extractBalancedPdfLiteral(latin, pos, MAX_RAW_LITERAL_TITLE_CHARS);
+      if (raw !== undefined) {
+        const decoded = decodePdfStringLiteral(raw);
+        if (decoded.trim().length > 0) return decoded;
       }
-      return codeUnitsToString(codeUnits);
+    } else if (ch === "<" && latin[pos + 1] !== "<") {
+      const hexMatch = /^<([0-9A-Fa-f]{2,})>/.exec(latin.slice(pos));
+      if (hexMatch) {
+        const decoded = decodeRawHexTitle(hexMatch[1]!);
+        if (decoded.trim().length > 0) return decoded;
+      }
     }
-    return codeUnitsToString(out);
   }
   return undefined;
+}
+
+/**
+ * Extract the content inside a PDF literal string `(...)`, supporting balanced
+ * unescaped nested parentheses and backslash escapes (PDF 1.7 §7.3.4.2).
+ */
+function extractBalancedPdfLiteral(
+  text: string,
+  openParenIndex: number,
+  maxLength: number,
+): string | undefined {
+  if (text[openParenIndex] !== "(") return undefined;
+  let depth = 1;
+  const limit = Math.min(text.length, openParenIndex + 1 + maxLength);
+  for (let index = openParenIndex + 1; index < limit; index += 1) {
+    const ch = text[index]!;
+    if (ch === "\\") {
+      index += 1;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(openParenIndex + 1, index);
+      }
+    }
+  }
+  return undefined;
+}
+
+function decodeRawHexTitle(content: string): string {
+  const normalized = content.length % 2 === 1 ? `${content}0` : content;
+  const utf16 = /^(?:feff|fffe)/i.test(normalized);
+  const out: number[] = [];
+  for (let index = 0; index + 1 < normalized.length; index += 2) {
+    out.push(parseInt(normalized.slice(index, index + 2), 16));
+  }
+  if (utf16) {
+    // Hex strings in the wild are frequently uppercase; FFFE is still a
+    // little-endian BOM.
+    const littleEndian = /^fffe/i.test(normalized);
+    const codeUnits: number[] = [];
+    for (let index = 2; index + 1 < out.length; index += 2) {
+      codeUnits.push(littleEndian
+        ? out[index]! | (out[index + 1]! << 8)
+        : (out[index]! << 8) | out[index + 1]!);
+    }
+    return codeUnitsToString(codeUnits);
+  }
+  return codeUnitsToString(out);
 }
 
 /**
@@ -295,13 +363,37 @@ function codeUnitsToString(units: readonly number[]): string {
   return result;
 }
 
-/** Decode PDF string literal escapes (`\(` -> `(`, `\\` -> `\`, `\n` etc.). */
+/** Decode PDF string literal escapes (`\(` -> `(`, `\\` -> `\`, `\n` -> LF, `\\n` -> `\n`). */
 function decodePdfStringLiteral(value: string): string {
-  return value
-    .replace(/\\([nrtbf])/g, (_, code: string) => (
-      { n: "\n", r: "\r", t: "\t", b: "\b", f: "\f" } as Record<string, string>
-    )[code]!)
-    .replace(/\\(.)/g, "$1");
+  return value.replace(/\\(\r\n|\r|\n|[0-7]{1,3}|.)/g, (_, seq: string) => {
+    switch (seq) {
+      case "\r\n":
+      case "\r":
+      case "\n":
+        return "";
+      case "n":
+        return "\n";
+      case "r":
+        return "\r";
+      case "t":
+        return "\t";
+      case "b":
+        return "\b";
+      case "f":
+        return "\f";
+      default:
+        if (/^[0-7]{1,3}$/.test(seq)) {
+          return String.fromCharCode(parseInt(seq, 8) & 0xff);
+        }
+        return seq;
+    }
+  });
+}
+
+function isCompatibleLineFont(a: number, b: number): boolean {
+  if (a <= 0 || b <= 0) return true;
+  const max = Math.max(a, b);
+  return Math.abs(a - b) <= Math.max(0.5, max * 0.15);
 }
 
 /**
@@ -321,24 +413,36 @@ function buildPageLayout(
   for (const item of items) {
     const str = item.str;
     if (str) {
-      if (!current) {
-        current = { text: "", fontSize: 0, y: item.transform?.[5] ?? 0 };
-      }
-      if (current.text.length === 0) {
-        current.text = str;
-      } else if (current.text.endsWith("-")) {
-        // Rejoin LaTeX hyphenation ("inter-" + "pret" -> "interpret").
-        current.text += str;
-      } else if (lineEnded) {
-        lines.push(current);
-        current = { text: str, fontSize: 0, y: item.transform?.[5] ?? 0 };
-      } else {
-        current.text += ` ${str}`;
-      }
       const transform = item.transform;
-      if (transform) {
-        // Font size = scale of the text-space matrix; baseline y = e/f entry.
-        current.fontSize = Math.max(current.fontSize, Math.hypot(transform[2]!, transform[3]!));
+      // Font size = scale of the text-space matrix; baseline y = f entry.
+      const itemFontSize = transform ? Math.hypot(transform[2]!, transform[3]!) : 0;
+      if (!current) {
+        current = { text: str, fontSize: itemFontSize, y: transform?.[5] ?? 0 };
+      } else if (lineEnded) {
+        // Rejoin LaTeX line-wrap hyphenation ("inter-" + EOL + "pret" -> "interpret")
+        // only on word wraps within the same font band, never across font/heading boundaries.
+        if (
+          /\p{L}-$/u.test(current.text)
+          && /^\p{Ll}/u.test(str)
+          && isCompatibleLineFont(current.fontSize, itemFontSize)
+        ) {
+          current.text = current.text.slice(0, -1) + str;
+          if (itemFontSize > 0) {
+            current.fontSize = Math.max(current.fontSize, itemFontSize);
+          }
+        } else {
+          lines.push(current);
+          current = { text: str, fontSize: itemFontSize, y: transform?.[5] ?? 0 };
+        }
+      } else {
+        if (/\p{L}-$/u.test(current.text) && /^\p{L}/u.test(str)) {
+          current.text += str;
+        } else {
+          current.text += ` ${str}`;
+        }
+        if (itemFontSize > 0) {
+          current.fontSize = Math.max(current.fontSize, itemFontSize);
+        }
       }
       lineEnded = false;
     }
@@ -353,7 +457,7 @@ function buildPageLayout(
     lines: lines.map((line) => ({
       text: line.text,
       fontSize: line.fontSize,
-      topFraction: height && height > 0 ? (height - line.y) / height : 0,
+      topFraction: view && height && height > 0 ? (view[3] - line.y) / height : 0,
     })),
   };
 }

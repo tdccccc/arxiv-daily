@@ -474,7 +474,9 @@ function decodeVectors(value: unknown, expectedLength: number): Float32Array | n
   const view = new DataView(words.buffer);
   const out = new Float32Array(expectedLength);
   for (let index = 0; index < expectedLength; index += 1) {
-    out[index] = view.getFloat32(index * 4, true);
+    const coordinate = view.getFloat32(index * 4, true);
+    if (typeof coordinate !== "number" || !Number.isFinite(coordinate)) return null;
+    out[index] = coordinate;
   }
   return out;
 }

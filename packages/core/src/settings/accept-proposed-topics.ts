@@ -1,5 +1,5 @@
 import type { PersonalLibraryProposedTopic } from "../library/personal-library-interest-profile";
-import { normalizeTopic } from "./topics";
+import { isReservedTopicTag, normalizeTopic } from "./topics";
 import type { Topic } from "./types";
 
 /**
@@ -32,7 +32,7 @@ function slugify(name: string): string {
     .replace(/^-+|-+$/gu, "")
     .slice(0, MAX_DERIVED_TOPIC_TAG_LENGTH)
     .replace(/-+$/gu, "");
-  return slug;
+  return isReservedTopicTag(slug) ? `${slug}-topic` : slug;
 }
 
 /**
@@ -46,11 +46,12 @@ function fallbackTag(ordinal: number): string {
 }
 
 function uniqueTag(base: string, taken: Set<string>): string {
-  if (!taken.has(base)) return base;
+  const safeBase = isReservedTopicTag(base) ? `${base}-topic` : base;
+  if (!taken.has(safeBase)) return safeBase;
   // Deterministic, and stable under re-acceptance of the same proposal: the
   // first free ordinal, not a random or time-based suffix.
   for (let suffix = 2; ; suffix += 1) {
-    const candidate = `${base}-${suffix}`;
+    const candidate = `${safeBase}-${suffix}`;
     if (!taken.has(candidate)) return candidate;
   }
 }

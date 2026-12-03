@@ -19,6 +19,15 @@ const cliMessages: ReadonlyArray<readonly [string,string]> = [
  ["改为生成 {0} 的日报", "Generate the report for {0} instead"],
  ["重新生成日报", "Regenerate report"],
  ["运行记录显示已完成，但日报文件已缺失；可以重新生成。", "The run is recorded as complete, but the report file is missing. You can regenerate it."],
+ ["生成已停止，修正设置后可以手动重试。", "Generation stopped. Fix your settings, then retry manually."],
+ ["研究问题", "Research problem"],
+ ["方法设计", "Method design"],
+ ["核心结果", "Core results"],
+ ["研究价值", "Research value"],
+ ["适用边界", "Scope and limits"],
+ ["模型 API 独立配置，仅用于 arXiv Daily。密钥留空保留现有值。", "The model API is configured independently for arXiv Daily. Leave keys blank to keep existing values."],
+ ["打开面向阅读工作台的 GitHub 问题页面，简要描述即可。", "Opens a blank GitHub issue for the Reading Workbench. A short description is enough."],
+ ["阅读字号无效。", "Reading font size is invalid."],
 ];
 for (const pair of [...workbenchMessages,...settingsMessages,...readingMessages,...cliMessages]) { catalog.set(pair[0],pair); catalog.set(pair[1],pair); }
 export function setUiLanguage(value: UiLanguage): void { language=value; }

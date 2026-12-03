@@ -10,6 +10,7 @@ import {
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_CAPABILITY_RESPONSE_BYTES = 64 * 1024;
+const MAX_SIDECAR_PAGE_BOUND = 100_000;
 
 export type SidecarDocumentParserErrorKind =
   | "invalid-endpoint"
@@ -93,15 +94,21 @@ export class LoopbackSidecarDocumentParser implements DocumentParser {
     if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > this.sidecar.maxRequestBytes) {
       throw new SidecarDocumentParserError("input-too-large", "PDF bytes exceed the sidecar request limit");
     }
+    const maxPages = normalizeMaxPages(options?.maxPages);
+    if (maxPages === 0) {
+      return { mediaType: "application/pdf", blocks: [] };
+    }
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "Content-Type": "application/pdf",
+      ...(maxPages !== undefined ? { "X-Max-Pages": String(maxPages) } : {}),
+    };
     let response: Awaited<ReturnType<HttpClient["request"]>>;
     try {
       response = await this.http.request({
         url: this.parseUrl.toString(),
         method: "POST",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/pdf",
-        },
+        headers,
         body: bytes.slice().buffer,
         timeoutMs: this.timeoutMs,
         signal: options?.signal,
@@ -121,6 +128,14 @@ export class LoopbackSidecarDocumentParser implements DocumentParser {
       assertCapabilities(parsed.document, this.capabilities);
     } catch (caught) {
       throw new SidecarDocumentParserError("invalid-response", "sidecar response exceeds its declared capabilities", { cause: caught });
+    }
+    if (maxPages !== undefined) {
+      return {
+        ...parsed.document,
+        blocks: parsed.document.blocks.filter(
+          (block) => block.locator.page === undefined || block.locator.page <= maxPages,
+        ),
+      };
     }
     return parsed.document;
   }
@@ -175,6 +190,11 @@ function decodeJson(body: string, maxBytes: number, label: string): unknown {
   } catch (caught) {
     throw new SidecarDocumentParserError("invalid-response", `${label} is not valid JSON`, { cause: caught });
   }
+}
+
+function normalizeMaxPages(value: number | undefined): number | undefined {
+  if (value === undefined || !Number.isFinite(value)) return undefined;
+  return Math.min(MAX_SIDECAR_PAGE_BOUND, Math.max(0, Math.floor(value)));
 }
 
 function timeout(value: number | undefined): number {

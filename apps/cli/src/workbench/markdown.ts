@@ -65,6 +65,33 @@ export function describeMarkdown(source: string): Pick<RenderedMarkdown, "title"
   return { title: headings.find(heading => heading.level === 1)?.title || headings[0]?.title || "", metadata };
 }
 
+export function headingSlug(title: string): string {
+  return title.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}\p{M}_-]+/gu, "-").replace(/^-+|-+$/g, "") || "section";
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** Percent-encode spaces and unsafe characters in a URI fragment without double-encoding existing escapes. */
+export function encodeUrlFragment(rawFragment: string): string | null {
+  if (hasControlCharacter(rawFragment)) return null;
+  let decoded = rawFragment;
+  try { decoded = decodeURIComponent(rawFragment); } catch { /* keep literal fragment with unescaped % */ }
+  if (hasControlCharacter(decoded)) return null;
+  let encoded = "";
+  for (const ch of decoded) {
+    const code = ch.codePointAt(0) ?? 0;
+    const isSafeUnicode = code > 0x9f && !/\s/u.test(ch);
+    encoded += isSafeUnicode || /^[A-Za-z0-9\-._~!$&'()*+,;=:@/?]$/.test(ch) ? ch : encodeURIComponent(ch);
+  }
+  return `#${encoded}`;
+}
+
 /** Render a projection only: the source Markdown and its frontmatter remain unchanged. */
 export function renderMarkdown(source: string, options: RenderMarkdownOptions = {}): RenderedMarkdown {
   const generation = splitGenerationMetrics(source);
@@ -78,7 +105,7 @@ export function renderMarkdown(source: string, options: RenderMarkdownOptions = 
     if (token.type === "heading_open") {
       const title = inlineText(tokens[index + 1]?.children ?? []);
       if (["summary sources", "总结依据"].includes(title.trim().replace(/[:：]$/, "").toLowerCase())) token.meta = { readingAppendix: true };
-      const stem = title.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}\p{M}_-]+/gu, "-").replace(/^-+|-+$/g, "") || "section";
+      const stem = headingSlug(title);
       let id = stem;
       let suffix = 2;
       while (usedIds.has(id)) id = `${stem}-${suffix++}`;
@@ -169,7 +196,13 @@ function hasUnsafeDestinationCharacter(value: string): boolean {
 
 function safeDestination(target: string, kind: "link" | "image", allowLocal: boolean): string | null {
   const value = target.trim();
-  if (!value || hasUnsafeDestinationCharacter(value) || value.startsWith("//")) return null;
+  if (!value || value.startsWith("//")) return null;
+  if (value.startsWith("#")) {
+    if (kind !== "link") return null;
+    const encoded = encodeUrlFragment(value.slice(1));
+    return encoded && !hasUnsafeDestinationCharacter(encoded) ? encoded : null;
+  }
+  if (hasUnsafeDestinationCharacter(value)) return null;
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(value)?.[1]?.toLowerCase();
   if (scheme) {
     if (scheme === "http" || scheme === "https") {
@@ -177,7 +210,6 @@ function safeDestination(target: string, kind: "link" | "image", allowLocal: boo
     }
     return scheme === "mailto" && kind === "link" ? value : null;
   }
-  if (value.startsWith("#")) return kind === "link" ? value : null;
   return allowLocal ? value : null;
 }
 
