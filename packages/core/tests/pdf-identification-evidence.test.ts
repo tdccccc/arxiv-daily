@@ -169,6 +169,19 @@ describe("pdf identification evidence", () => {
     });
   });
 
+  it("handles malformed XMP tags with repeated '<' characters without backtracking", () => {
+    const xmp = `<x:xmpmeta><rdf:Description>
+      <dc:identifier>${"<".repeat(2000)} https://arxiv.org/abs/2502.01234v1</dc:identifier>
+      <dc:title><rdf:li xml:lang="x-default">${"<".repeat(500)}<span>Linear</span> Time XMP Title</rdf:li></dc:title>
+    </rdf:Description></x:xmpmeta>`;
+    const pdf = pdfWith([{ text: xmp, raw: true }]);
+    expect(extractPdfIdentificationEvidenceWithSource(pdf)).toEqual({
+      arxivId: "2502.01234",
+      arxivIdSource: "xmp",
+      title: "Linear Time XMP Title",
+    });
+  });
+
   it("scans the tail metadata region for Info dict /arXivID in large non-linearized PDFs", () => {
     const padding = " ".repeat(600 * 1024);
     const tailPdf = bytesOf([

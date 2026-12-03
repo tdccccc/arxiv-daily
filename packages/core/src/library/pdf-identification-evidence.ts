@@ -301,12 +301,12 @@ function xmpArxivId(xmpText: string): string | undefined {
     const listItems = Array.from(inner.matchAll(/<rdf:li\b[^>]*>([\s\S]{1,500}?)<\/rdf:li>/gi));
     if (listItems.length > 0) {
       for (const item of listItems) {
-        const candidate = decodeXmlEntities(item[1]!.replace(/<[^>]+>/g, " ")).trim();
+        const candidate = decodeXmlEntities(stripXmlTags(item[1]!)).trim();
         const id = modernArxivIdFromText(candidate);
         if (id) return id;
       }
     } else {
-      const candidate = decodeXmlEntities(inner.replace(/<[^>]+>/g, " ")).trim();
+      const candidate = decodeXmlEntities(stripXmlTags(inner)).trim();
       const id = modernArxivIdFromText(candidate);
       if (id) return id;
     }
@@ -330,11 +330,11 @@ function xmpTitle(xmpText: string): string | undefined {
         ? [defaultItem, ...listItems.filter((item) => item !== defaultItem)]
         : listItems;
       for (const item of ordered) {
-        const candidate = decodeXmlEntities(item[2]!.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+        const candidate = decodeXmlEntities(stripXmlTags(item[2]!)).replace(/\s+/g, " ").trim();
         if (candidate) return candidate;
       }
     } else {
-      const candidate = decodeXmlEntities(inner.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+      const candidate = decodeXmlEntities(stripXmlTags(inner)).replace(/\s+/g, " ").trim();
       if (candidate) return candidate;
     }
   }
@@ -344,6 +344,28 @@ function xmpTitle(xmpText: string): string | undefined {
     if (candidate) return candidate;
   }
   return undefined;
+}
+
+/** Strip XML tags in linear time without backtracking on repeated `<` characters. */
+function stripXmlTags(text: string): string {
+  let out = "";
+  let pos = 0;
+  while (pos < text.length) {
+    const open = text.indexOf("<", pos);
+    if (open < 0) {
+      out += text.slice(pos);
+      break;
+    }
+    out += text.slice(pos, open);
+    const close = text.indexOf(">", open + 1);
+    if (close < 0) {
+      out += text.slice(open);
+      break;
+    }
+    out += close > open + 1 ? " " : "<>";
+    pos = close + 1;
+  }
+  return out;
 }
 
 function decodeXmlEntities(text: string): string {
