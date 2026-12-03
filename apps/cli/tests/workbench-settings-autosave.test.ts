@@ -215,3 +215,19 @@ it('lets the server validate a complete UNC save root',async()=>{
  const {form,binding,request}=await setup(true);field(form,'vaultRoot').value='\\\\server\\share';
  expect(await binding.close()).toBe(true);expect((posts(request)[0]![1] as any).values.vaultRoot).toBe('\\\\server\\share');
 });
+
+it('updates the submitted provider when baseUrl changes to Anthropic, Zhipu, OpenAI, or a custom host',async()=>{
+ const {form,request}=await setup();
+ change(form,'baseUrl','https://api.anthropic.com/v1');
+ await vi.waitFor(()=>expect(posts(request)).toHaveLength(1));
+ expect((posts(request)[0]![1] as any).values).toMatchObject({baseUrl:'https://api.anthropic.com/v1',provider:'anthropic'});
+ change(form,'baseUrl','https://open.bigmodel.cn/api/paas/v4');
+ await vi.waitFor(()=>expect(posts(request)).toHaveLength(2));
+ expect((posts(request)[1]![1] as any).values).toMatchObject({baseUrl:'https://open.bigmodel.cn/api/paas/v4',provider:'zhipu'});
+ change(form,'baseUrl','https://api.openai.com/v1');
+ await vi.waitFor(()=>expect(posts(request)).toHaveLength(3));
+ expect((posts(request)[2]![1] as any).values).toMatchObject({baseUrl:'https://api.openai.com/v1',provider:'openai'});
+ change(form,'baseUrl','https://proxy.example/v1');
+ await vi.waitFor(()=>expect(posts(request)).toHaveLength(4));
+ expect((posts(request)[3]![1] as any).values).toMatchObject({baseUrl:'https://proxy.example/v1',provider:'custom'});
+});

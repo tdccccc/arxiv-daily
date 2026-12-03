@@ -4,9 +4,9 @@ import { throwIfCancelled } from "../services/cancellation";
 import { normalizeArxivId } from "../services/manual-fetch";
 import { searchArxivTitle } from "./arxiv-title-search";
 import {
-  extractPdfIdentificationEvidence,
+  extractPdfIdentificationEvidenceWithSource,
   PDF_IDENTIFICATION_EVIDENCE_VERSION,
-  type PdfIdentificationEvidence,
+  type PdfIdentificationEvidenceWithSource,
 } from "./pdf-identification-evidence";
 import type { PersonalLibraryFileIdentifier } from "./personal-library-reconciliation";
 import type { ScopedLibrarySource } from "./scoped-library-source";
@@ -39,13 +39,28 @@ export function createPdfLibraryFileIdentifier(input: {
   http: HttpClient;
   /** Spacing and cooldowns for the title search; tests pass one with a fake clock. */
   requestCoordinator?: ArxivRequestCoordinator;
+  /**
+   * Controls sending extracted PDF `/Title` strings to `export.arxiv.org`:
+   * - `true`: allow external title search for PDFs without an authoritative
+   *   Info-dict `/arXivID` (authorized / opted-in scans).
+   * - `false`: never send any PDF title to `export.arxiv.org` (local/unconsented scans).
+   * - `undefined` (default): only run title-witness search on PDFs that already
+   *   carry a non-Info-dict embedded arXiv identifier (stream header or XMP), so
+   *   private non-arXiv PDFs are never silently transmitted.
+   */
+  allowExternalTitleSearch?: boolean;
 }): PersonalLibraryFileIdentifier {
   let consecutiveLookupFailures = 0;
+  const version = input.allowExternalTitleSearch === true
+    ? PDF_IDENTIFICATION_EVIDENCE_VERSION * 10 + 1
+    : input.allowExternalTitleSearch === false
+      ? PDF_IDENTIFICATION_EVIDENCE_VERSION * 10 + 2
+      : PDF_IDENTIFICATION_EVIDENCE_VERSION;
   return {
-    version: PDF_IDENTIFICATION_EVIDENCE_VERSION,
+    version,
     async identify(logicalPath, signal, size) {
       throwIfCancelled(signal);
-      let evidence: PdfIdentificationEvidence;
+      let evidence: PdfIdentificationEvidenceWithSource;
       try {
         const [head, tail] = await Promise.all([
           input.source.readBinary(logicalPath, { signal, start: 0, end: PDF_IDENTIFICATION_HEAD_BYTES }),
@@ -57,13 +72,21 @@ export function createPdfLibraryFileIdentifier(input: {
         const combined = new Uint8Array(head.byteLength + tail.byteLength);
         combined.set(new Uint8Array(head));
         combined.set(new Uint8Array(tail), head.byteLength);
-        evidence = extractPdfIdentificationEvidence(combined);
+        evidence = extractPdfIdentificationEvidenceWithSource(combined);
       } catch {
         throwIfCancelled(signal);
         return null;
       }
       const directId = evidence.arxivId ? normalizeArxivId(evidence.arxivId) : null;
-      if (evidence.title && (!directId || !/^arxiv:/i.test(evidence.title))) {
+      // The Info dict's /arXivID is written by arXiv's submission system as the
+      // file's own identity claim: trust it directly without querying arXiv by title.
+      const hasAuthoritativeDirectId = directId !== null && evidence.arxivIdSource === "info-dict";
+      const externalTitleSearchAllowed = input.allowExternalTitleSearch === true
+        ? true
+        : input.allowExternalTitleSearch === false
+          ? false
+          : evidence.arxivId !== undefined;
+      if (!hasAuthoritativeDirectId && externalTitleSearchAllowed && evidence.title && (!directId || !/^arxiv:/i.test(evidence.title))) {
         try {
           if (consecutiveLookupFailures >= MAX_CONSECUTIVE_LOOKUP_FAILURES) {
             throw new Error("arXiv title lookups are paused after repeated failures");

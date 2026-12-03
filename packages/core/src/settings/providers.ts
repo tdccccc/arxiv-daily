@@ -65,3 +65,30 @@ export const PROVIDER_PRESETS: Record<string, ProviderPreset> = {
     reasoningEfforts: ["low", "medium", "high"],
   },
 };
+
+const PROVIDER_HOSTNAMES = new Map<string, string>(
+  Object.entries(PROVIDER_PRESETS).flatMap(([id, preset]) => {
+    if (!preset.baseUrl) return [];
+    try {
+      return [[new URL(preset.baseUrl).hostname.toLowerCase(), id]];
+    } catch {
+      return [];
+    }
+  }),
+);
+
+/**
+ * Infer the provider preset id from an LLM API base URL hostname.
+ * Known provider hosts map to their preset id; any unrecognized or empty URL
+ * resets to `"custom"` so stale provider-specific request parameters do not bleed.
+ */
+export function inferLlmProviderFromBaseUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return "custom";
+  try {
+    const hostname = new URL(trimmed).hostname.toLowerCase();
+    return PROVIDER_HOSTNAMES.get(hostname) ?? "custom";
+  } catch {
+    return "custom";
+  }
+}

@@ -39,6 +39,7 @@ export interface InitOptions {
   fetchModels?: (input: {
     apiKey: string;
     baseUrl: string;
+    provider: string;
   }) => Promise<string[]>;
   /**
    * The wizard's connection test once a model, a thinking mode and an effort
@@ -466,8 +467,9 @@ async function runStep(
           ? await opts.fetchModels({
               apiKey: state.apiKey,
               baseUrl: state.baseUrl,
+              provider: state.providerId,
             })
-          : await defaultFetchModels(state.apiKey, state.baseUrl);
+          : await defaultFetchModels(state.apiKey, state.baseUrl, state.providerId);
         state.remoteModels = models;
         spin?.stop(
           models.length > 0
@@ -955,12 +957,14 @@ function finishCancel(useClack: boolean): number {
 async function defaultFetchModels(
   apiKey: string,
   baseUrl: string,
+  provider: string,
 ): Promise<string[]> {
   const logger = new Logger("warn");
   const host = buildNodeHostAdapters({ rootDir: process.cwd() });
   const client = new LlmClient(
     {
       ...DEFAULT_SETTINGS.llm,
+      provider,
       apiKey,
       baseUrl,
       model: DEFAULT_SETTINGS.llm.model,

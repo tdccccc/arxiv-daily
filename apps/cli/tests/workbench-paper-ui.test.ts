@@ -233,3 +233,75 @@ it("renders math in document titles and table of contents", async () => {
  expect(root.querySelector('.toc-pane a .katex')).toBeTruthy();
  expect(root.querySelectorAll('.reading-pane h1')).toHaveLength(1);
 });
+
+it("exposes ignored scope and status option, and shows saved scope when legacy saved papers exist", async () => {
+  const savedPaper = { ...paper, key: "arxiv:2609.12346", arxivId: "2609.12346", title: "Obsidian saved paper", status: "saved" };
+  const ignoredPaper = { ...paper, key: "arxiv:2609.12347", arxivId: "2609.12347", title: "Ignored paper", status: "ignored" };
+  const counts = { all: 2, inbox: 1, to_read: 0, read: 0, saved: 1, starred: 0, ignored: 1 };
+  const { root, fetcher } = setup(url => {
+    if (!url.pathname.endsWith("api/papers")) return undefined;
+    const scope = url.searchParams.get("scope") || "all";
+    if (scope === "saved") return json(list([savedPaper], { counts }));
+    if (scope === "ignored") return json(list([ignoredPaper], { counts }));
+    return json(list([paper, savedPaper], { counts }));
+  });
+  await ready(root);
+  const options = Array.from(root.querySelectorAll<HTMLOptionElement>('[data-mark="status"] option')).map(option => option.value);
+  expect(options).toContain("ignored");
+  const savedScope = root.querySelector<HTMLButtonElement>('[data-scope="saved"]')!;
+  const ignoredScope = root.querySelector<HTMLButtonElement>('[data-scope="ignored"]')!;
+  expect(savedScope.hidden).toBe(false);
+  expect(savedScope.textContent).toContain("1");
+  expect(ignoredScope.hidden).toBe(false);
+  expect(ignoredScope.textContent).toContain("1");
+  savedScope.click();
+  await vi.waitFor(() => expect(root.querySelector(".reading-pane")?.textContent).toContain("Obsidian saved paper"));
+  ignoredScope.click();
+  await vi.waitFor(() => expect(root.querySelector(".reading-pane")?.textContent).toContain("Ignored paper"));
+  expect(fetcher.mock.calls.some(([u]) => String(u).includes("scope=saved"))).toBe(true);
+  expect(fetcher.mock.calls.some(([u]) => String(u).includes("scope=ignored"))).toBe(true);
+});
+
+it("renders and persists reading status and favorite marks inside the Paper Note reader view", async () => {
+  let notePaper = { ...paper, detailPath: "papers/2609.12345.md" };
+  const rendered = renderMarkdown("# Efficient inference\n\n## Method\n\nDetailed note body.");
+  const { root, fetcher } = setup((url, init) => {
+    if (url.pathname.endsWith("api/papers")) return json(list([notePaper]));
+    if (url.pathname.endsWith("api/document")) {
+      return json({
+        path: "papers/2609.12345.md",
+        kind: "papers",
+        date: "2026-10-01",
+        arxivId: "2609.12345",
+        authors: "Ada",
+        ...rendered,
+        title: "Efficient inference",
+        related: [],
+        originalUrl: paper.originalUrl,
+        pdfUrl: paper.pdfUrl,
+        paper: notePaper,
+      });
+    }
+    if (url.pathname.endsWith("api/paper/mark") && init?.method === "POST") {
+      const body = JSON.parse(String(init.body)) as { action: string; value: string | boolean };
+      notePaper = body.action === "status"
+        ? { ...notePaper, status: String(body.value) }
+        : { ...notePaper, priority: body.value ? "high" : "normal", starred: Boolean(body.value) };
+      return json({ paper: notePaper });
+    }
+  }, `?document=${encodeURIComponent("papers/2609.12345.md")}`);
+
+  await vi.waitFor(() => expect(root.querySelector(".document-header .paper-marks")).toBeTruthy());
+  expect(root.querySelector<HTMLSelectElement>('.document-header [data-mark="status"]')?.value).toBe("inbox");
+  change(root, '.document-header [data-mark="status"]', "read");
+  await vi.waitFor(() => expect(root.querySelector<HTMLSelectElement>('.document-header [data-mark="status"]')?.value).toBe("read"));
+  click(root, '.document-header [data-mark="star"]');
+  await vi.waitFor(() => expect(root.querySelector('.document-header [data-mark="star"]')?.getAttribute("aria-pressed")).toBe("true"));
+  const markBodies = fetcher.mock.calls
+    .filter(([u]) => String(u) === "api/paper/mark")
+    .map(([, init]) => JSON.parse(String(init?.body)));
+  expect(markBodies).toEqual([
+    { key: notePaper.key, action: "status", value: "read", expected: "inbox" },
+    { key: notePaper.key, action: "star", value: true, expected: "normal" },
+  ]);
+});

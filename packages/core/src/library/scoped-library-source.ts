@@ -6,7 +6,7 @@ export interface LibrarySourceEntry {
   size?: number;
   mtimeMs?: number;
   /** `unsafe-name`: the name cannot be a catalog path (a backslash, or a drive-like prefix such as "A:"). */
-  ignoredReason?: "symbolic-link" | "unsupported-entry" | "unsafe-name";
+  ignoredReason?: "symbolic-link" | "unsupported-entry" | "unsafe-name" | "permission-denied";
 }
 
 export interface LibraryInventory {

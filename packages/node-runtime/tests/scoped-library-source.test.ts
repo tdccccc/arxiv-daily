@@ -1,7 +1,24 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, mkdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { chmod, mkdtemp, mkdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+const fsHooks = vi.hoisted(() => ({
+  open: undefined as ((actual: typeof import("node:fs/promises").open, ...args: Parameters<typeof import("node:fs/promises").open>) => ReturnType<typeof import("node:fs/promises").open>) | undefined,
+  lstat: undefined as ((actual: typeof import("node:fs/promises").lstat, ...args: Parameters<typeof import("node:fs/promises").lstat>) => ReturnType<typeof import("node:fs/promises").lstat>) | undefined,
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    open: (...args: Parameters<typeof actual.open>) =>
+      fsHooks.open ? fsHooks.open(actual.open, ...args) : actual.open(...args),
+    lstat: (...args: Parameters<typeof actual.lstat>) =>
+      fsHooks.lstat ? fsHooks.lstat(actual.lstat, ...args) : actual.lstat(...args),
+  };
+});
+
 import {
   createEmptyPersonalLibraryCatalog,
   createPersonalLibraryIdentificationFingerprint,
@@ -16,6 +33,8 @@ import { openScopedLibrarySource } from "../src/scoped-library-source";
 const tempDirs: string[] = [];
 
 afterEach(async () => {
+  fsHooks.open = undefined;
+  fsHooks.lstat = undefined;
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -156,10 +175,135 @@ describe("openScopedLibrarySource", () => {
       await source.readBinary("papers/example.pdf", { start: 7, end: 999 }),
     ))).toEqual([7, 8, 9]);
     // start 0 end 0 and inverted ranges are rejected
+    await expect(source.readBinary("papers/example.pdf", { start: 0, end: 0 }))
+      .rejects.toMatchObject({ kind: "unsafe-path" });
     await expect(source.readBinary("papers/example.pdf", { start: 5, end: 5 }))
       .rejects.toMatchObject({ kind: "unsafe-path" });
     await expect(source.readBinary("papers/example.pdf", { start: 6, end: 3 }))
       .rejects.toMatchObject({ kind: "unsafe-path" });
+  });
+
+  it("allows bounded range reads on files larger than maxReadBytes while preserving full-file and range caps", async () => {
+    const root = await makeTempDir();
+    const bytes = Uint8Array.from({ length: 20 }, (_, i) => i);
+    await writeFile(join(root, "large.pdf"), bytes);
+    const source = await openScopedLibrarySource(root, { maxReadBytes: 6 });
+
+    // Unbounded read still enforces the whole-file cap
+    await expect(source.readBinary("large.pdf"))
+      .rejects.toMatchObject({ kind: "limit-exceeded" });
+    await expect(source.readBinary("large.pdf", { maxBytes: Number.MAX_SAFE_INTEGER }))
+      .rejects.toMatchObject({ kind: "limit-exceeded" });
+
+    // Bounded head, tail, and 1-byte validation reads within maxReadBytes succeed
+    expect(Array.from(new Uint8Array(
+      await source.readBinary("large.pdf", { start: 0, end: 1, maxBytes: Number.MAX_SAFE_INTEGER }),
+    ))).toEqual([0]);
+    expect(Array.from(new Uint8Array(
+      await source.readBinary("large.pdf", { start: 0, end: 6 }),
+    ))).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(Array.from(new Uint8Array(
+      await source.readBinary("large.pdf", { start: 15, end: 20 }),
+    ))).toEqual([15, 16, 17, 18, 19]);
+
+    // Bounded range exceeding capability maxReadBytes or tighter per-call maxBytes is still rejected
+    await expect(source.readBinary("large.pdf", { start: 0, end: 7, maxBytes: 100 }))
+      .rejects.toMatchObject({ kind: "limit-exceeded" });
+    await expect(source.readBinary("large.pdf", { start: 0, end: 5, maxBytes: 4 }))
+      .rejects.toMatchObject({ kind: "limit-exceeded" });
+  });
+
+  it("loops over short POSIX reads until the full requested range is read", async () => {
+    const root = await makeTempDir();
+    await writeFile(join(root, "chunked.pdf"), Uint8Array.from([10, 11, 12, 13, 14, 15, 16, 17]));
+    const source = await openScopedLibrarySource(root);
+
+    let readCalls = 0;
+    fsHooks.open = async (actualOpen, ...args) => {
+      const handle = await actualOpen(...args);
+      const realRead = handle.read.bind(handle);
+      handle.read = (async (buffer: Uint8Array, options?: { offset?: number; length?: number; position?: number | null }) => {
+        readCalls += 1;
+        const maxChunk = Math.min(options?.length ?? buffer.byteLength, 2);
+        return realRead(buffer, { ...options, length: maxChunk });
+      }) as typeof handle.read;
+      return handle;
+    };
+
+    const result = await source.readBinary("chunked.pdf", { start: 1, end: 7 });
+    expect(Array.from(new Uint8Array(result))).toEqual([11, 12, 13, 14, 15, 16]);
+    expect(readCalls).toBe(3);
+  });
+
+  it("throws io error on premature EOF without looping forever", async () => {
+    const root = await makeTempDir();
+    await writeFile(join(root, "truncated.pdf"), Uint8Array.from([1, 2, 3, 4]));
+    const source = await openScopedLibrarySource(root);
+
+    let readCalls = 0;
+    fsHooks.open = async (actualOpen, ...args) => {
+      const handle = await actualOpen(...args);
+      handle.read = (async (buffer: Uint8Array) => {
+        readCalls += 1;
+        return { bytesRead: 0, buffer };
+      }) as typeof handle.read;
+      return handle;
+    };
+
+    await expect(source.readBinary("truncated.pdf", { start: 0, end: 4 }))
+      .rejects.toMatchObject({ kind: "io" });
+    expect(readCalls).toBe(1);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "skips unreadable subdirectories with EACCES instead of aborting inventory",
+    async () => {
+      const root = await makeTempDir();
+      const locked = join(root, "locked");
+      await mkdir(locked);
+      await writeFile(join(locked, "secret.pdf"), "secret");
+      await writeFile(join(root, "ok.pdf"), "ok");
+      await chmod(locked, 0o000);
+
+      try {
+        const source = await openScopedLibrarySource(root);
+        const inventory = await source.inventory();
+        expect(inventory.truncated).toBe(false);
+        expect(inventory.entries).toEqual(expect.arrayContaining([
+          { path: "locked", type: "ignored", ignoredReason: "permission-denied" },
+          expect.objectContaining({ path: "ok.pdf", type: "file", size: 2 }),
+        ]));
+      } finally {
+        await chmod(locked, 0o755);
+      }
+    },
+  );
+
+  it("skips entries that vanish (ENOENT) or fail lstat with EACCES during inventory", async () => {
+    const root = await makeTempDir();
+    await writeFile(join(root, "vanished.pdf"), "gone");
+    await writeFile(join(root, "denied.pdf"), "nope");
+    await writeFile(join(root, "good.pdf"), "good");
+    const source = await openScopedLibrarySource(root);
+
+    fsHooks.lstat = async (actualLstat, target, options) => {
+      const targetStr = String(target);
+      if (targetStr.endsWith("vanished.pdf")) {
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      }
+      if (targetStr.endsWith("denied.pdf")) {
+        throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+      }
+      return actualLstat(target, options);
+    };
+
+    const inventory = await source.inventory();
+    expect(inventory.truncated).toBe(false);
+    expect(inventory.entries).toEqual(expect.arrayContaining([
+      { path: "denied.pdf", type: "ignored", ignoredReason: "permission-denied" },
+      expect.objectContaining({ path: "good.pdf", type: "file", size: 4 }),
+    ]));
+    expect(inventory.entries.some((entry) => entry.path === "vanished.pdf")).toBe(false);
   });
 
   it("exposes a canonical root identity for authorization binding", async () => {

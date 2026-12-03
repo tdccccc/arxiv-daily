@@ -53,6 +53,14 @@ export interface LibraryWorkflowOptions {
   assertCurrent: () => void | Promise<void>;
   assertAuthorized: (purpose: "directions" | "embedding") => void | Promise<void>;
   embeddingRequiresAuthorization?: boolean;
+  /**
+   * Whether scanning may send extracted PDF `/Title` strings to `export.arxiv.org`
+   * to identify files without an authoritative Info-dict `/arXivID`. When omitted,
+   * external title search is enabled only when the library connection carries an
+   * active remote authorization grant so local/unconsented scans never leak
+   * private PDF titles.
+   */
+  allowExternalTitleSearch?: boolean;
   topicSettings?: LibraryTopicSettingsPort;
   createId?: () => string;
   now?: () => Date;
@@ -144,10 +152,17 @@ export class LibraryWorkflow {
     const inventory = listed ?? await this.options.source.inventory({ signal: run.signal });
     await this.check(run.signal);
     const current = await this.loadCatalog();
+    const allowExternalTitleSearch = this.options.allowExternalTitleSearch !== undefined
+      ? this.options.allowExternalTitleSearch
+      : await this.canUseExternalTitleSearch(run.signal);
     const reconciled = await reconcilePersonalLibraryCatalog({
       current, inventory, eligibleExtensions: this.options.connection.eligibleExtensions,
       resolver: new ArxivLibraryMetadataResolver(this.options.arxivFetcher),
-      identifyFile: createPdfLibraryFileIdentifier({ source: this.options.source, http: this.options.http }),
+      identifyFile: createPdfLibraryFileIdentifier({
+        source: this.options.source,
+        http: this.options.http,
+        allowExternalTitleSearch,
+      }),
       now: this.now(), signal: run.signal,
     });
     await this.check(run.signal);
@@ -228,6 +243,7 @@ export class LibraryWorkflow {
       const embedding = await this.options.createEmbedding(run.signal);
       const guardedEmbedding: EmbeddingModel = {
         modelId: embedding.modelId, dimension: embedding.dimension, prefixPolicy: embedding.prefixPolicy,
+        ...(embedding.remote === undefined ? {} : { remote: embedding.remote }),
         embed: async (texts, opts) => {
           await this.checkEmbedding(opts?.signal);
           return embedding.embed(texts, opts);
@@ -315,7 +331,8 @@ export class LibraryWorkflow {
       if (record.status !== "ready") return [];
       const paper = catalog.papers[record.paperKey];
       const title = paper?.title ?? record.title;
-      if (!title) return [];
+      if (!title?.trim()) return [];
+      if (!paper && record.paperKey.startsWith("file:") && !record.abstract?.trim()) return [];
       return [{ paperKey: record.paperKey, title, abstract: paper?.abstract ?? record.abstract ?? "", categories: [...(paper?.categories ?? [])] }];
     }).sort((left, right) => left.paperKey.localeCompare(right.paperKey));
     await this.check();
@@ -505,6 +522,16 @@ export class LibraryWorkflow {
   private async checkEmbedding(signal?: AbortSignal): Promise<void> {
     await this.check(signal);
     if (this.options.embeddingRequiresAuthorization) await this.options.assertAuthorized("embedding");
+  }
+  private async canUseExternalTitleSearch(signal?: AbortSignal): Promise<boolean> {
+    if (!this.options.connection.authorization) return false;
+    try {
+      await this.options.assertAuthorized("directions");
+      return true;
+    } catch {
+      throwIfCancelled(signal);
+      return false;
+    }
   }
   private guardedLlm(signal?: AbortSignal): PersonalLibraryDirectionLlmPort {
     return { call: async (messages, options) => {

@@ -472,9 +472,14 @@ function generationContract(variant: {
   });
 }
 
-/** Non-arXiv evidence is indexed independently of catalog identity. */
+/**
+ * Non-arXiv evidence is indexed independently of catalog identity, and requires
+ * both an extracted title and a verified abstract so non-paper PDFs without an
+ * Abstract marker are not transmitted to remote LLM endpoints (ADR 0004 §7).
+ */
 function fallbackPaperFromManifest(record: FullTextPaperKnowledgeRecord | undefined): PersonalLibraryFallbackPaperRecord | null {
-  if (!record || record.status !== "ready" || !record.title) return null;
+  if (!record || record.status !== "ready" || !record.title?.trim()) return null;
+  if (record.paperKey.startsWith("file:") && !record.abstract?.trim()) return null;
   return {
     paperKey: record.paperKey,
     source: "file",
@@ -522,7 +527,9 @@ export async function proposeClusteredPersonalLibraryDirections(
 
   options.onProgress?.({ phase: "reading", completed: 0, total: 0 });
   const { papers: clusteringInput, mergedDuplicates } = await buildClusteringInput(
-    options.knowledgeBase, PERSONAL_LIBRARY_MAX_SELECTED_CATALOG_PAPERS,
+    options.knowledgeBase,
+    PERSONAL_LIBRARY_MAX_SELECTED_CATALOG_PAPERS,
+    { excludeUntitledFallback: true, excludeAbstractlessFallback: true },
   );
   if (mergedDuplicates.length > 0) options.onDuplicatesMerged?.(mergedDuplicates);
   if (clusteringInput.length === 0) {

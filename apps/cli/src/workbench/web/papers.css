@@ -34,7 +34,7 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .star-button[aria-pressed="true"] { color: var(--accent); }
 .paper-pagination { display: flex; justify-content: space-between; align-items: center; padding: 24px 0; font-size: 11px; color: var(--muted); }
 .paper-pagination button:disabled { cursor: default; }
-.paper-overview .paper-marks { margin: 20px 0; }
+.document-header .paper-marks { margin: 20px 0; }
 .paper-overview .document-links { align-items: center; font-size: 12px; }
 .overview-content section { margin: 28px 0; }
 .overview-content h2 { font-size: 16px; margin: 0 0 12px; }

@@ -359,3 +359,23 @@ it("does not start a first report after shutdown interrupts its announcement loo
     expect(run).not.toHaveBeenCalled();
   } finally { release(); await closing; }
 });
+
+it("omits CSP sandbox for inline PDF assets while keeping nosniff and sandboxing SVG assets", async () => {
+  const { get, vaultRoot } = await setup();
+  await mkdir(join(vaultRoot, "research/pdfs"), { recursive: true });
+  await writeFile(join(vaultRoot, "research/pdfs/1706.03762.pdf"), "%PDF-1.4\n%%EOF\n");
+  await writeFile(join(vaultRoot, "research/papers/figures/diagram.svg"), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+
+  const pdfRes = await get("api/asset?path=research/pdfs/1706.03762.pdf");
+  expect(pdfRes.status).toBe(200);
+  expect(pdfRes.headers.get("content-type")).toBe("application/pdf");
+  expect(pdfRes.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(pdfRes.headers.get("content-security-policy")).not.toContain("sandbox");
+  expect(pdfRes.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+
+  const svgRes = await get("api/asset?path=research/papers/figures/diagram.svg");
+  expect(svgRes.status).toBe(200);
+  expect(svgRes.headers.get("content-type")).toBe("image/svg+xml");
+  expect(svgRes.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(svgRes.headers.get("content-security-policy")).toContain("sandbox");
+});

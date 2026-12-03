@@ -456,15 +456,18 @@ export class SchedulerDriver {
           result: result ?? { kind: "skipped", reason: "lock held" },
         });
       }
-      await this.deps.recentDates?.refresh(batch?.signal);
+      const recentSnapshot = await this.deps.recentDates?.refresh(batch?.signal);
+      const canFilterByRecentDates =
+        Boolean(this.deps.recentDates?.hasDate) &&
+        !isRecentDatesUnavailable(recentSnapshot);
       for (let i = 0; i < dateStrings.length; i += 1) {
         if (this.isCancellationRequested(batch)) break;
         const date = dateStrings[i];
         if (!date || retriedPending.has(date)) continue;
         if (
           date !== today &&
-          this.deps.recentDates?.hasDate &&
-          !this.deps.recentDates.hasDate(date)
+          canFilterByRecentDates &&
+          !this.deps.recentDates!.hasDate!(date)
         ) {
           continue;
         }
@@ -1317,6 +1320,14 @@ function preservedCompletedPaperCount(
     return previousEntry.papersWritten ?? nextPapersWritten;
   }
   return nextPapersWritten;
+}
+
+function isRecentDatesUnavailable(snapshot: unknown): boolean {
+  if (!snapshot || typeof snapshot !== "object" || !("status" in snapshot)) {
+    return false;
+  }
+  const status = (snapshot as { status?: unknown }).status;
+  return status === "failed" || status === "idle";
 }
 
 function errorMessage(error: unknown): string {

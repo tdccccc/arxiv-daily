@@ -1,5 +1,6 @@
 import { deriveTopicDescription, normalizeTopic } from "./topics";
 import { isValidMaxDailyPapers } from "./daily-paper-limit";
+import { inferLlmProviderFromBaseUrl } from "./providers";
 import { getBusinessSetting } from "./schema";
 import type { PluginSettings } from "./types";
 import { isDetailSelectionProfile, sanitizeDetailSelection } from "./detail-selection";
@@ -17,6 +18,9 @@ export function normalizeSettingsEdits(candidate: PluginSettings, changedKeys: r
     const llm = result.llm;
     for (const field of ["apiKey", "provider", "baseUrl", "model", "reasoningEffort"] as const) llm[field] = text(llm[field], `llm.${field}`);
     llm.baseUrl = endpoint(llm.baseUrl, "llm.baseUrl");
+    if (touches("llm.baseUrl") && (!changedKeys.includes("llm.provider") || !llm.provider)) {
+      llm.provider = inferLlmProviderFromBaseUrl(llm.baseUrl);
+    }
     bool(llm.thinkingMode, "llm.thinkingMode");
   }
   if (touches("arxiv.categories")) {

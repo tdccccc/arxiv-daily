@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { deflate, Deflate, Inflate } from "pako";
-import { extractPdfIdentificationEvidence } from "../src/library/pdf-identification-evidence";
+import {
+  extractPdfIdentificationEvidence,
+  extractPdfIdentificationEvidenceWithSource,
+} from "../src/library/pdf-identification-evidence";
 import { extractArxivIdsFromText } from "../src/library/pdf-text-utils";
 
 function bytesOf(parts: Array<string | Uint8Array>): Uint8Array {
@@ -80,6 +83,26 @@ describe("pdf identification evidence", () => {
       ],
     );
     expect(extractPdfIdentificationEvidence(pdf).arxivId).toBe("2512.16010");
+  });
+
+  it("extracts bare modern arXiv IDs from Info dict /arXivID and /arXiv entries while rejecting invalid ones", () => {
+    const bareArxivId = pdfWith([], ["/arXivID (2610.00001) "]);
+    expect(extractPdfIdentificationEvidenceWithSource(bareArxivId)).toEqual({
+      arxivId: "2610.00001",
+      arxivIdSource: "info-dict",
+    });
+
+    const bareVersionedArxiv = pdfWith([], ["/arXiv (2610.00001v2) "]);
+    expect(extractPdfIdentificationEvidenceWithSource(bareVersionedArxiv)).toEqual({
+      arxivId: "2610.00001",
+      arxivIdSource: "info-dict",
+    });
+
+    const invalidMonth = pdfWith([], ["/arXivID (2413.12345) "]);
+    expect(extractPdfIdentificationEvidence(invalidMonth).arxivId).toBeUndefined();
+
+    const preModernYear = pdfWith([], ["/arXivID (0612.1234) "]);
+    expect(extractPdfIdentificationEvidence(preModernYear).arxivId).toBeUndefined();
   });
 
   it("falls back to stream headers when the Info dict has no /arXivID", () => {
@@ -220,6 +243,28 @@ describe("pdf identification evidence inflation budget", () => {
       .toEqual({ arxivId: "2309.03258", title });
     expect(extractPdfIdentificationEvidence(pdfWith([filler, stamp], [`/Title (${title}) `])))
       .toEqual({ arxivId: "2302.05010", title });
+  });
+
+  it("reports the provenance of extracted arXiv IDs without altering the public evidence shape", () => {
+    const xmp = `<x:xmpmeta><rdf:Description><dc:identifier><rdf:li>https://arxiv.org/abs/2309.03258v3</rdf:li></dc:identifier></rdf:Description></x:xmpmeta>`;
+    const infoPdf = pdfWith([stamp], [`/arXivID (https://arxiv.org/abs/2512.16010v1) `, `/Title (${title}) `]);
+    expect(extractPdfIdentificationEvidenceWithSource(infoPdf)).toEqual({
+      arxivId: "2512.16010",
+      arxivIdSource: "info-dict",
+      title,
+    });
+    expect(extractPdfIdentificationEvidence(infoPdf)).toEqual({
+      arxivId: "2512.16010",
+      title,
+    });
+    expect(extractPdfIdentificationEvidenceWithSource(pdfWith([stamp]))).toEqual({
+      arxivId: "2302.05010",
+      arxivIdSource: "stream-header",
+    });
+    expect(extractPdfIdentificationEvidenceWithSource(pdfWith([{ text: xmp }]))).toEqual({
+      arxivId: "2309.03258",
+      arxivIdSource: "xmp",
+    });
   });
 });
 

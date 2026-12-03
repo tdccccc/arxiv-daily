@@ -12,6 +12,8 @@ import {
   FullTextKnowledgeBaseStoreError,
 } from "../src/library/fulltext/knowledge-base-store";
 import { indexPersonalLibraryFullText } from "../src/library/fulltext/index-orchestration";
+import { buildFullTextGeneration, type GenerationObjectSpool } from "../src/library/fulltext/generation-index-builder";
+import { blockObjectChecksum } from "../src/library/fulltext/generation-index-format";
 import { createEmptyPersonalLibraryCatalog } from "../src/library/personal-library-catalog";
 import { DEFAULT_SETTINGS } from "../src/settings/defaults";
 
@@ -677,5 +679,231 @@ describe("model-switch rebuilds with the real file store", () => {
     }
     memory.setAtomicImplementation(null);
     expect(await run("local-model", 4)).toMatchObject({ indexed: failure === "cancel" ? 1 : 0, reused: failure === "cancel" ? 1 : 2, failed: 0 });
+  });
+});
+
+describe("same-model update atomicity before manifest CAS (ADR 0013)", () => {
+  function memorySpool(): GenerationObjectSpool {
+    const objects = new Map<string, Uint8Array>();
+    return {
+      async put(seed, bytes) {
+        const copy = new Uint8Array(bytes);
+        objects.set(seed.path, copy);
+        return { ...seed, byteLength: copy.byteLength, checksum: blockObjectChecksum(copy) };
+      },
+      async read(ref) {
+        const bytes = objects.get(ref.path);
+        if (!bytes) throw new Error(`missing spool ${ref.path}`);
+        return new Uint8Array(bytes);
+      },
+      async removeAll() { objects.clear(); },
+    };
+  }
+
+  const INDEX_DERIVATION = {
+    builderVersion: 1, denseCenteringVersion: 1, tokenizerVersion: 1, postingsVersion: 1,
+  } as const;
+
+  it.each(["cancel", "cas-failure"] as const)(
+    "preserves the committed paper and passes validateSourceBinding after %s on a same-model update",
+    async (failure) => {
+      const memory = makeStorage();
+      let now = new Date("2026-08-05T09:00:00.000Z");
+      const kb = store(memory.storage, () => now);
+      const makeCatalog = (fp: string) => {
+        const catalog = createEmptyPersonalLibraryCatalog(scope, identification);
+        catalog.files["library/a.pdf"] = {
+          path: "library/a.pdf",
+          status: "ready",
+          paperKey: "arxiv:2403.19236",
+          arxivId: "2403.19236",
+          observationFingerprint: fp,
+          updatedAt: now.toISOString(),
+        };
+        catalog.papers["arxiv:2403.19236"] = {
+          paperKey: "arxiv:2403.19236",
+          source: "arxiv",
+          externalId: "2403.19236",
+          title: "Original Paper Title",
+          authors: ["A. Author"],
+          abstract: "Original abstract.",
+          published: "2024-03-28T00:00:00.000Z",
+          updated: "2024-03-28T00:00:00.000Z",
+          primaryCategory: "cs.AI",
+          categories: ["cs.AI"],
+          evidenceDepth: "metadata-and-abstract",
+          filePaths: ["library/a.pdf"],
+        };
+        return catalog;
+      };
+      let extractedText = "Original Paper Title\nAbstract\n" + "Original scientific abstract content. ".repeat(15);
+      const source = {
+        inventory: async () => ({ entries: [], truncated: false }),
+        readBinary: async (path: string) => new TextEncoder().encode(path).buffer,
+      };
+      const extractor = {
+        provenance: { id: "fixture", version: "1" },
+        extractPdfText: async () => ({ pages: [extractedText] }),
+      };
+      const embedCalls = vi.fn(async (texts: readonly string[]) => texts.map(() => new Float32Array(4).fill(1)));
+      const embedding = {
+        modelId: "same-model",
+        dimension: 4,
+        prefixPolicy: "none" as const,
+        embed: embedCalls,
+      };
+
+      // Initial commit at revision 1
+      await indexPersonalLibraryFullText({
+        catalog: makeCatalog(`sha256:${"1".repeat(64)}`),
+        source, extractor, embedding, store: kb, now: () => now,
+      });
+      const committedManifest = await kb.loadManifest();
+      const committedDocBefore = await kb.loadPaper("arxiv:2403.19236", committedManifest);
+      expect(committedDocBefore).not.toBeNull();
+
+      // Update the PDF with same model/dimension, then cancel or fail CAS after savePaper
+      now = new Date("2026-08-05T10:00:00.000Z");
+      extractedText = "Updated Paper Title\nAbstract\n" + "Updated scientific abstract content. ".repeat(15);
+      const controller = new AbortController();
+      embedCalls.mockClear();
+      await expect(indexPersonalLibraryFullText({
+        catalog: makeCatalog(`sha256:${"2".repeat(64)}`),
+        source, extractor, embedding, store: kb, now: () => now,
+        signal: controller.signal,
+        beforeManifestCommit: () => {
+          if (failure === "cancel") {
+            controller.abort("user cancelled");
+            return;
+          }
+          throw new Error("CAS conflict");
+        },
+      })).rejects.toThrow();
+
+      // Committed manifest and live committed paper file must remain 100% consistent
+      expect(await kb.loadManifest()).toEqual(committedManifest);
+      expect(await kb.loadPaper("arxiv:2403.19236")).toEqual(committedDocBefore);
+      expect(await kb.loadPaper("arxiv:2403.19236", committedManifest)).toEqual(committedDocBefore);
+
+      // Generation builder's validateSourceBinding must succeed against the committed KB
+      const builtBeforeRetry = await buildFullTextGeneration({
+        manifest: committedManifest,
+        loadPaper: (paperKey) => kb.loadPaper(paperKey, committedManifest),
+        generationId: "gen-committed",
+        indexDerivation: INDEX_DERIVATION,
+        spool: memorySpool(),
+      });
+      expect(builtBeforeRetry.descriptor.corpusStats.indexedPaperCount).toBe(1);
+      await builtBeforeRetry.dispose();
+
+      // Retrying the interrupted same-model update reuses the staged paper without re-embedding
+      embedCalls.mockClear();
+      const retried = await indexPersonalLibraryFullText({
+        catalog: makeCatalog(`sha256:${"2".repeat(64)}`),
+        source, extractor, embedding, store: kb, now: () => new Date("2026-08-05T11:00:00.000Z"),
+      });
+      expect(retried).toMatchObject({ indexed: 0, reused: 1, failed: 0 });
+      expect(embedCalls).not.toHaveBeenCalled();
+
+      const updatedManifest = await kb.loadManifest();
+      expect(updatedManifest.revision).toBe(2);
+      const updatedDoc = await kb.loadPaper("arxiv:2403.19236", updatedManifest);
+      expect(updatedDoc?.textHash).not.toBe(committedDocBefore?.textHash);
+      expect(updatedDoc?.updatedAt).toBe(updatedManifest.papers["arxiv:2403.19236"]?.updatedAt);
+
+      // Generation builder also succeeds against the updated manifest
+      const builtAfterRetry = await buildFullTextGeneration({
+        manifest: updatedManifest,
+        loadPaper: (paperKey) => kb.loadPaper(paperKey, updatedManifest),
+        generationId: "gen-updated",
+        indexDerivation: INDEX_DERIVATION,
+        spool: memorySpool(),
+      });
+      expect(builtAfterRetry.descriptor.corpusStats.indexedPaperCount).toBe(1);
+      await builtAfterRetry.dispose();
+    },
+  );
+
+  it("preserves committed fallback paper on cancelled rename and cleans superseded versions on later commits", async () => {
+    const memory = makeStorage();
+    let now = new Date("2026-08-05T09:00:00.000Z");
+    const kb = store(memory.storage, () => now);
+    const pdfBytes = "stable-fallback-pdf-content";
+    const source = {
+      inventory: async () => ({ entries: [], truncated: false }),
+      readBinary: async () => new TextEncoder().encode(pdfBytes).buffer,
+    };
+    let parserVersion = "1";
+    const extractor = {
+      get provenance() { return { id: "fixture", version: parserVersion }; },
+      extractPdfText: async () => ({
+        pages: ["Fallback Paper Title\nAbstract\n" + "Detailed scientific abstract body text. ".repeat(15)],
+      }),
+    };
+    const embedding = {
+      modelId: "same-model",
+      dimension: 4,
+      prefixPolicy: "none" as const,
+      embed: async (texts: readonly string[]) => texts.map(() => new Float32Array(4).fill(1)),
+    };
+    const makeCatalog = (path: string, fp: string) => {
+      const catalog = createEmptyPersonalLibraryCatalog(scope, identification);
+      catalog.files[path] = {
+        path, status: "unresolved", reason: "unrecognized-filename",
+        observationFingerprint: fp, updatedAt: now.toISOString(),
+      };
+      return catalog;
+    };
+
+    // Rev 1: initial fallback paper
+    await indexPersonalLibraryFullText({
+      catalog: makeCatalog("library/v1.pdf", `sha256:${"1".repeat(64)}`),
+      source, extractor, embedding, store: kb, now: () => now,
+    });
+    const rev1 = await kb.loadManifest();
+    const paperKey = Object.keys(rev1.papers)[0]!;
+    const rev1Doc = await kb.loadPaper(paperKey, rev1);
+    expect(rev1Doc?.filePaths).toEqual(["library/v1.pdf"]);
+
+    // Rename fallback paper, then cancel before manifest commit
+    now = new Date("2026-08-05T10:00:00.000Z");
+    await expect(indexPersonalLibraryFullText({
+      catalog: makeCatalog("library/v2.pdf", `sha256:${"2".repeat(64)}`),
+      source, extractor, embedding, store: kb, now: () => now,
+      beforeManifestCommit: () => { throw new Error("cancelled before commit"); },
+    })).rejects.toThrow("cancelled before commit");
+
+    // Live committed document still matches Rev 1 (filePaths === ["library/v1.pdf"])
+    expect((await kb.loadPaper(paperKey))?.filePaths).toEqual(["library/v1.pdf"]);
+    const builtRev1 = await buildFullTextGeneration({
+      manifest: rev1,
+      loadPaper: (key) => kb.loadPaper(key, rev1),
+      generationId: "gen-rev1",
+      indexDerivation: INDEX_DERIVATION,
+      spool: memorySpool(),
+    });
+    await builtRev1.dispose();
+
+    // Commit Rev 2 (renamed), then Rev 3 (derivation rebuild)
+    await indexPersonalLibraryFullText({
+      catalog: makeCatalog("library/v2.pdf", `sha256:${"2".repeat(64)}`),
+      source, extractor, embedding, store: kb, now: () => now,
+    });
+    const rev2 = await kb.loadManifest();
+    expect((await kb.loadPaper(paperKey, rev2))?.filePaths).toEqual(["library/v2.pdf"]);
+
+    now = new Date("2026-08-05T11:00:00.000Z");
+    parserVersion = "2";
+    await indexPersonalLibraryFullText({
+      catalog: makeCatalog("library/v2.pdf", `sha256:${"2".repeat(64)}`),
+      source, extractor, embedding, store: kb, now: () => now,
+    });
+    const rev3 = await kb.loadManifest();
+    expect((await kb.loadPaper(paperKey, rev3))?.derivation?.parser.version).toBe("2");
+    // Backup (rev2) remains readable alongside current (rev3), while obsolete base file is cleaned up
+    expect((await kb.loadPaper(paperKey, rev2))?.derivation?.parser.version).toBe("1");
+    expect(memory.files[createFullTextKnowledgeBasePaperPath(memory.storage, kb.paths, paperKey)]).toBeUndefined();
+    const versionFiles = Object.keys(memory.files).filter((path) => path.includes("/versions/"));
+    expect(versionFiles).toHaveLength(2);
   });
 });

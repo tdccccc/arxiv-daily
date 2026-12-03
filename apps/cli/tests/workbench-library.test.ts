@@ -292,3 +292,18 @@ it("keeps catalog, review and PDF reading available while a library model job ow
     expect((await f.store.load())?.topics[0]?.directions).toHaveLength(2);
   } finally { await lease?.release(); }
 });
+
+it("serves api/library/pdf inline without CSP sandbox while retaining nosniff", async () => {
+  const f = await reviewFixture();
+  const app = await startWorkbench({ config: f.config, libraryOptions: f.options });
+  try {
+    const res = await fetch(new URL("api/library/pdf?key=arxiv%3A2610.00001", app.url));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/pdf");
+    expect(res.headers.get("content-disposition")).toContain("inline");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("content-security-policy")).not.toContain("sandbox");
+    expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(await res.text()).toContain("%PDF-1.4");
+  } finally { await app.close(); }
+});

@@ -257,6 +257,10 @@ export class ArxivDailySettingTab extends PluginSettingTab {
    * by the framework on 1.13+, so no version guard is needed here.
    */
   override getSettingDefinitions(): SettingDefinitionItem[] {
+    // Obsidian 1.13+ renders declaratively and skips legacy display(), so
+    // apply the root settings scope class here to keep Library row layout and
+    // prefers-reduced-motion styles active.
+    this.containerEl?.addClass("arxiv-daily-settings");
     return buildSettingDefinitions({
       plugin: this.plugin,
       showSetupGuide: this.shouldShowSetupGuide(),

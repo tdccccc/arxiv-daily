@@ -279,6 +279,46 @@ describe("clusterPaperVectors (SNN)", () => {
     expect(themes.some((keys) => keys.includes("p-a1") && keys.includes("p-b1"))).toBe(false);
   });
 
+  it("clusters a 2-paper single-chunk library with default centering enabled", () => {
+    const papers = [
+      paper("p-1", blend(0.9, THEME_A, 0.435, oneHot(1))),
+      paper("p-2", blend(0.9, THEME_A, 0.435, oneHot(2))),
+    ];
+    const result = clusterPaperVectors(papers, { centerCorpus: true, similarityQuantile: 0.95 });
+    expect(result.clusters).toHaveLength(1);
+    expect(result.clusters[0]!.paperKeys).toEqual(["p-1", "p-2"]);
+    expect(result.clusters[0]!.memberConfidence["p-1"]).toBeGreaterThan(0.7);
+    expect(result.outliers).toEqual([]);
+  });
+
+  it("clusters 3 and 4 equidistant single-chunk papers sharing a theme under default centering", () => {
+    const three = [1, 2, 3].map((i) => paper(`p-${i}`, blend(0.85, THEME_A, 0.52, oneHot(i))));
+    const threeResult = clusterPaperVectors(three, { centerCorpus: true, similarityQuantile: 0.95 });
+    expect(threeResult.clusters).toHaveLength(1);
+    expect(threeResult.clusters[0]!.paperKeys).toEqual(["p-1", "p-2", "p-3"]);
+    expect(threeResult.outliers).toEqual([]);
+
+    const four = [1, 2, 3, 4].map((i) => paper(`p-${i}`, blend(0.85, THEME_A, 0.52, oneHot(i))));
+    const fourResult = clusterPaperVectors(four, { centerCorpus: true, similarityQuantile: 0.95 });
+    expect(fourResult.clusters).toHaveLength(1);
+    expect(fourResult.clusters[0]!.paperKeys).toEqual(["p-1", "p-2", "p-3", "p-4"]);
+    expect(fourResult.outliers).toEqual([]);
+  });
+
+  it("does not fabricate clusters from orthogonal zero-similarity papers in tiny corpora", () => {
+    const twoOrthogonal = [paper("p-1", oneHot(0)), paper("p-2", oneHot(1))];
+    expect(clusterPaperVectors(twoOrthogonal, { centerCorpus: true, similarityQuantile: 0.95 })).toEqual({
+      clusters: [],
+      outliers: ["p-1", "p-2"],
+    });
+
+    const threeOrthogonal = [paper("p-1", oneHot(0)), paper("p-2", oneHot(1)), paper("p-3", oneHot(2))];
+    expect(clusterPaperVectors(threeOrthogonal, { centerCorpus: true, similarityQuantile: 0.95 })).toEqual({
+      clusters: [],
+      outliers: ["p-1", "p-2", "p-3"],
+    });
+  });
+
   it("returns an empty result for empty input", () => {
     expect(clusterPaperVectors([])).toEqual({ clusters: [], outliers: [] });
   });
@@ -437,5 +477,38 @@ describe("buildClusteringInput", () => {
 
     expect(papers.length).toBe(2);
     expect(mergedDuplicates).toEqual([]);
+  });
+
+  it("can exclude titleless fallback papers while keeping titled fallback and arXiv papers", async () => {
+    const store = new MemoryStore();
+    store.manifest.papers = {
+      "arxiv:2608.00001": {
+        paperKey: "arxiv:2608.00001", status: "ready", modelId: "fake", dimension: DIMENSION,
+        textHash: `sha256:${"1".repeat(64)}`, filePaths: ["a.pdf"],
+        observationFingerprints: [`sha256:${"c".repeat(64)}`], chunkCount: 1,
+        updatedAt: "2026-08-05T00:00:00.000Z",
+      },
+      "file:sha256:aaaa": {
+        paperKey: "file:sha256:aaaa", status: "ready", modelId: "fake", dimension: DIMENSION,
+        textHash: `sha256:${"2".repeat(64)}`, title: "Titled Local Paper",
+        filePaths: ["b.pdf"], observationFingerprints: [`sha256:${"d".repeat(64)}`], chunkCount: 1,
+        updatedAt: "2026-08-05T00:00:00.000Z",
+      },
+      "file:sha256:bbbb": {
+        paperKey: "file:sha256:bbbb", status: "ready", modelId: "fake", dimension: DIMENSION,
+        textHash: `sha256:${"3".repeat(64)}`,
+        filePaths: ["untitled.pdf"], observationFingerprints: [`sha256:${"e".repeat(64)}`], chunkCount: 1,
+        updatedAt: "2026-08-05T00:00:00.000Z",
+      },
+    };
+    await store.savePaper(documentWithChunks("arxiv:2608.00001", 1));
+    await store.savePaper(readyWithTitle("file:sha256:aaaa", "Titled Local Paper"));
+    await store.savePaper(documentWithChunks("file:sha256:bbbb", 1));
+
+    const { papers } = await buildClusteringInput(store, 100, { excludeUntitledFallback: true });
+    expect(papers.map(({ paperKey }) => paperKey)).toEqual([
+      "arxiv:2608.00001",
+      "file:sha256:aaaa",
+    ]);
   });
 });

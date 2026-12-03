@@ -5,6 +5,8 @@ import {
   DiagnosticsModal,
   isSupportedPaperIndexSchemaVersion,
   isValidCalendarDate,
+  PAPER_MARKS,
+  patchForMark,
   registerCommands,
 } from "../src/commands";
 import {
@@ -649,6 +651,126 @@ describe("registerCommands", () => {
 
     await vi.waitFor(() => expect(refreshFromVault).toHaveBeenCalledOnce());
     expect(plugin.buildPaperIndex).toHaveBeenCalled();
+  });
+
+  it("registers Mark current paper as Read and includes Read in PAPER_MARKS and Set paper mark modal", () => {
+    Modal.opened = [];
+    const plugin = makePlugin();
+    registerCommands(plugin as any);
+    const commands = vi.mocked(plugin.addCommand).mock.calls.map(([value]) => value);
+
+    expect(PAPER_MARKS).toContainEqual({ value: "read", label: "Read" });
+    expect(commands.find((c) => c.id === "mark-current-read")).toMatchObject({
+      id: "mark-current-read",
+      name: "Mark current paper as Read",
+    });
+
+    const modalCmd = commands.find((c) => c.id === "set-paper-status");
+    modalCmd?.callback?.();
+    const modal = Modal.opened.at(-1)!;
+    const optionValues = Array.from(modal.contentEl.querySelectorAll("option")).map(
+      (opt) => ({ value: (opt as HTMLOptionElement).value, text: opt.textContent }),
+    );
+    expect(optionValues).toContainEqual({ value: "read", text: "Read" });
+  });
+
+  it("preserves existing star priority across reading-status marks and preserves reading status on Highlight", async () => {
+    const primaryPath = "arxiv-daily/.index/papers.json";
+    const storage = makeStorage({
+      [primaryPath]: JSON.stringify({
+        schemaVersion: 5,
+        updatedAt: "2026-08-10T00:00:00.000Z",
+        papers: {
+          "arxiv:2608.10002": {
+            paperKey: "arxiv:2608.10002",
+            source: "arxiv",
+            externalId: "2608.10002",
+            arxivId: "2608.10002",
+            title: "Starred Paper",
+            authors: ["A. Author"],
+            published: "2026-08-10",
+            updated: "2026-08-10",
+            category: "cs.AI",
+            categories: ["cs.AI"],
+            topics: ["agents"],
+            primaryTopic: "agents",
+            detail: false,
+            status: "inbox",
+            priority: "high",
+            seenDates: ["2026-08-10"],
+            dailyReports: ["arxiv-daily/daily/2026-08-10.md"],
+            discoveryProvenanceByReport: {},
+            paperPath: null,
+            arxivUrl: "https://arxiv.org/abs/2608.10002",
+            pdfUrl: "https://arxiv.org/pdf/2608.10002",
+            pdfPath: "",
+            zoteroKey: "",
+            zoteroUri: "",
+            citationKey: "",
+            projects: [],
+          },
+        },
+      }),
+    });
+    const store = new PaperIndexStore(storage, DEFAULT_SETTINGS.output);
+    const plugin = makePlugin();
+    Object.assign(plugin.app.workspace, {
+      getActiveFile: vi.fn(() => ({ basename: "2608.10002" })),
+    });
+    Object.assign(plugin.app, {
+      metadataCache: { getFileCache: vi.fn(() => null) },
+    });
+    Object.assign(plugin.app.vault, {
+      create: vi.fn(async () => ({ path: "arxiv-daily/papers/2608.10002.md" })),
+      createFolder: vi.fn(async () => undefined),
+    });
+    plugin.buildPaperIndex = vi.fn(() => store as never);
+    registerCommands(plugin as any);
+
+    const runCommand = async (id: string) => {
+      const cmd = vi.mocked(plugin.addCommand).mock.calls
+        .map(([value]) => value)
+        .find((value) => value.id === id);
+      expect(cmd).toBeDefined();
+      cmd!.callback?.();
+      await vi.waitFor(async () => {
+        const expected = patchForMark(id.replace("mark-current-", "") as never);
+        const current = await store.get("2608.10002");
+        if (expected.status !== undefined) expect(current?.status).toBe(expected.status);
+        if (expected.priority !== undefined) expect(current?.priority).toBe(expected.priority);
+      });
+    };
+
+    // Reading status marks must never overwrite priority: "high" back to "normal".
+    for (const [id, expectedStatus] of [
+      ["mark-current-watch", "to_read"],
+      ["mark-current-read", "read"],
+      ["mark-current-saved", "saved"],
+      ["mark-current-ignored", "ignored"],
+      ["mark-current-inbox", "inbox"],
+    ] as const) {
+      await runCommand(id);
+      const entry = await store.get("2608.10002");
+      expect(entry?.status).toBe(expectedStatus);
+      expect(entry?.priority).toBe("high");
+    }
+
+    // Highlight must set priority: "high" without wiping existing "read" or "saved" status.
+    await store.setStatus("2608.10002", "read");
+    await store.setPriority("2608.10002", "normal");
+    await runCommand("mark-current-highlight");
+    expect(await store.get("2608.10002")).toMatchObject({
+      status: "read",
+      priority: "high",
+    });
+
+    await store.setStatus("2608.10002", "saved");
+    await store.setPriority("2608.10002", "normal");
+    await runCommand("mark-current-highlight");
+    expect(await store.get("2608.10002")).toMatchObject({
+      status: "saved",
+      priority: "high",
+    });
   });
 
   it("opens today's daily report through the writer-normalized path", async () => {

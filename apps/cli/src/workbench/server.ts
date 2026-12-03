@@ -283,7 +283,7 @@ export async function startWorkbench(options: WorkbenchOptions) {
     }
     if (route === "api/library/pdf" && method === "GET") {
       const bytes = await new WorkbenchLibrary(config, options.libraryOptions).pdf(url.searchParams.get("key") || "");
-      res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+      res.setHeader("Content-Security-Policy", `default-src 'none'; object-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors ${frameAncestor}`);
       res.writeHead(200, { "Content-Type": "application/pdf", "Content-Disposition": "inline; filename=paper.pdf" });
       return res.end(Buffer.from(bytes));
     }
@@ -302,7 +302,11 @@ export async function startWorkbench(options: WorkbenchOptions) {
       const found = all.filter(entry => (kind === "all" || entry.kind === kind) && (!query || `${entry.title} ${entry.authors} ${entry.arxivId} ${entry.date} ${entry.path}`.toLocaleLowerCase().includes(query)));
       return json(res, 200, { documents: found.slice(offset, offset + limit), total: found.length, offset, nextOffset: offset + limit < found.length ? offset + limit : null, counts: { daily: all.filter(entry => entry.kind === "daily").length, papers: all.filter(entry => entry.kind === "papers").length } });
     }
-    if (method === "GET" && route === "api/document") return json(res, 200, await documents.document(url.searchParams.get("path") || ""));
+    if (method === "GET" && route === "api/document") {
+      const document = await documents.document(url.searchParams.get("path") || "");
+      const paper = document.kind === "papers" ? await papers.findForDocument(document.path, document.arxivId) : null;
+      return json(res, 200, paper ? { ...document, paper } : document);
+    }
     if (method === "GET" && route === "api/raw") {
       const source = await documents.raw(url.searchParams.get("path") || "");
       res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
@@ -310,7 +314,12 @@ export async function startWorkbench(options: WorkbenchOptions) {
     }
     if (method === "GET" && route === "api/asset") {
       const asset = await documents.asset(url.searchParams.get("path") || "");
-      res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+      res.setHeader(
+        "Content-Security-Policy",
+        asset.type === "application/pdf"
+          ? `default-src 'none'; object-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors ${frameAncestor}`
+          : `default-src 'none'; style-src 'unsafe-inline'; sandbox; frame-ancestors ${frameAncestor}`,
+      );
       let start = 0, end = asset.size - 1;
       if (req.headers.range) {
         const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);

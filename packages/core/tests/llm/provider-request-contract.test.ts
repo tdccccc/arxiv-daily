@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { LlmClient } from "../../src/llm/client";
+import { buildChatCompletionsUrl, buildLlmRequestUrl, LlmClient } from "../../src/llm/client";
 import { DEFAULT_SETTINGS } from "../../src/settings/defaults";
 import { Logger } from "../../src/services/logger";
 import type { HttpRequest } from "../../src/core/adapters";
@@ -74,8 +75,43 @@ describe("provider request contract", () => {
     const settings = { ...DEFAULT_SETTINGS.llm, provider: "anthropic", baseUrl: "https://api.anthropic.com/v1", model: "claude-opus-4-7", thinkingMode: true, reasoningEffort: "high" };
     const native = buildCheckpointGenerationIdentity(settings, 0);
     expect(native.mode).toEqual({ kind: "anthropic-adaptive", reasoningEffort: "high" });
-    expect(native.endpointDigest).not.toBe(buildCheckpointGenerationIdentity({ ...settings, provider: "custom" }, 0).endpointDigest);
+    expect(buildLlmRequestUrl(settings)).toBe("https://api.anthropic.com/v1/messages");
+    expect(native.endpointDigest).toBe(
+      `sha256:${createHash("sha256").update("https://api.anthropic.com/v1/messages").digest("hex")}`,
+    );
+    expect(native.endpointDigest).not.toBe(
+      `sha256:${createHash("sha256").update(buildChatCompletionsUrl(settings.baseUrl)).digest("hex")}`,
+    );
+    expect(native.endpointDigest).not.toBe(
+      buildCheckpointGenerationIdentity({ ...settings, baseUrl: "https://proxy.example.com/v1" }, 0).endpointDigest,
+    );
   });
+
+  it.each(["deepseek", "openai", "zhipu", "custom"])(
+    "uses native Anthropic protocol on api.anthropic.com even with legacy stale provider %s",
+    async (staleProvider) => {
+      const { client, request, body } = fixture(staleProvider, false, {
+        baseUrl: "https://api.anthropic.com/v1",
+        model: "claude-sonnet-4-6",
+      });
+      request.mockResolvedValueOnce({
+        ...answer,
+        bodyText: [
+          { type: "content_block_delta", delta: { type: "text_delta", text: "2" } },
+          { type: "message_stop" },
+        ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+      });
+
+      await expect(client.call(prompt, { maxCompletionTokens: 2048 })).resolves.toBe("2");
+      expect(request.mock.calls[0]![0]).toMatchObject({
+        url: "https://api.anthropic.com/v1/messages",
+        headers: { "x-api-key": "test-key", "anthropic-version": "2023-06-01" },
+      });
+      expect(request.mock.calls[0]![0].headers).not.toHaveProperty("Authorization");
+      expect(body()).toMatchObject({ max_tokens: 2048, thinking: { type: "disabled" } });
+      expect(body()).not.toHaveProperty("max_completion_tokens");
+    },
+  );
 
   it("rejects native Anthropic error events without exposing the API key", async () => {
     const { client, request } = fixture("anthropic", true, { baseUrl: "https://api.anthropic.com/v1", model: "claude-opus-4-7" });

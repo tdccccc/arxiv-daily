@@ -63,7 +63,11 @@ class NodeScopedLibrarySource implements OpenedScopedLibrarySource {
     const entries: LibrarySourceEntry[] = [];
     let truncated = false;
 
-    const visit = async (relativeDir: string, depth: number): Promise<void> => {
+    const visit = async (
+      relativeDir: string,
+      depth: number,
+      folderEntryIndex?: number,
+    ): Promise<void> => {
       throwIfCancelled(options.signal);
       const absoluteDir = relativeDir
         ? path.join(this.canonicalRoot, ...relativeDir.split("/"))
@@ -75,6 +79,20 @@ class NodeScopedLibrarySource implements OpenedScopedLibrarySource {
         await assertCanonicalDirectory(this.canonicalRoot, absoluteDir);
       } catch (error) {
         if (error instanceof LibrarySourceError) throw error;
+        if (depth > 0 && isSkippableEntryError(error)) {
+          if (folderEntryIndex !== undefined) {
+            if (isPermissionError(error)) {
+              entries[folderEntryIndex] = {
+                path: relativeDir,
+                type: "ignored",
+                ignoredReason: "permission-denied",
+              };
+            } else {
+              entries.splice(folderEntryIndex, 1);
+            }
+          }
+          return;
+        }
         throw mapFsError(error, "Unable to list the selected library");
       }
 
@@ -99,6 +117,17 @@ class NodeScopedLibrarySource implements OpenedScopedLibrarySource {
           const absoluteEntry = path.join(absoluteDir, dirEntry.name);
           const entryInfo = await inspectInventoryEntry(absoluteEntry, dirEntry);
           throwIfCancelled(options.signal);
+          if (entryInfo.kind === "missing") {
+            continue;
+          }
+          if (entryInfo.kind === "permission-denied") {
+            entries.push({
+              path: relativePath,
+              type: "ignored",
+              ignoredReason: "permission-denied",
+            });
+            continue;
+          }
           if (entryInfo.kind === "symbolic-link") {
             entries.push({
               path: relativePath,
@@ -108,9 +137,10 @@ class NodeScopedLibrarySource implements OpenedScopedLibrarySource {
             continue;
           }
           if (entryInfo.kind === "directory") {
+            const entryIndex = entries.length;
             entries.push({ path: relativePath, type: "folder" });
             if (depth < maxDepth) {
-              await visit(relativePath, depth + 1);
+              await visit(relativePath, depth + 1, entryIndex);
               if (truncated) return;
             } else {
               truncated = true;
@@ -134,11 +164,20 @@ class NodeScopedLibrarySource implements OpenedScopedLibrarySource {
         }
       } catch (error) {
         if (isCancellationError(error) || error instanceof LibrarySourceError) throw error;
+        if (depth > 0 && isSkippableEntryError(error)) {
+          return;
+        }
         throw mapFsError(error, "Unable to list the selected library");
       } finally {
         await directory.close().catch(() => undefined);
       }
-      await assertCanonicalDirectory(this.canonicalRoot, absoluteDir);
+      try {
+        await assertCanonicalDirectory(this.canonicalRoot, absoluteDir);
+      } catch (error) {
+        if (error instanceof LibrarySourceError) throw error;
+        if (depth > 0 && isSkippableEntryError(error)) return;
+        throw mapFsError(error, "Unable to list the selected library");
+      }
     };
 
     await visit("", 0);
@@ -195,41 +234,48 @@ class NodeScopedLibrarySource implements OpenedScopedLibrarySource {
       }
 
       const maxBytes = boundedPositiveInteger(options.maxBytes, this.maxReadBytes);
-      if (handleInfo.size > maxBytes) {
+      const hasRange = options.start !== undefined || options.end !== undefined;
+      if (!hasRange && handleInfo.size > maxBytes) {
         throw new LibrarySourceError(
           "limit-exceeded",
           "The requested library file exceeds the configured read limit",
         );
       }
       const start = nonNegativeInteger(options.start, 0);
-      const end = Math.min(boundedPositiveInteger(options.end, handleInfo.size), handleInfo.size);
+      const requestedEnd = options.end === undefined
+        ? handleInfo.size
+        : nonNegativeInteger(options.end, 0);
+      const end = Math.min(requestedEnd, handleInfo.size);
       if (start >= end) {
         throw new LibrarySourceError("unsafe-path", "The requested library range is empty");
       }
 
       throwIfCancelled(options.signal);
-      const rangeBytes = Math.min(end, handleInfo.size) - start;
-      const buffer = new Uint8Array(rangeBytes);
-      if (rangeBytes > 0) {
-        const { bytesRead } = await handle.read(buffer, {
-          offset: 0,
-          length: rangeBytes,
-          position: start,
-        });
-        if (bytesRead < rangeBytes) {
-          throw new LibrarySourceError(
-            "io",
-            "The requested library range could not be fully read",
-          );
-        }
-      }
-      throwIfCancelled(options.signal);
-      if (buffer.byteLength > maxBytes) {
+      const rangeBytes = end - start;
+      if (rangeBytes > maxBytes) {
         throw new LibrarySourceError(
           "limit-exceeded",
           "The requested library file exceeds the configured read limit",
         );
       }
+      const buffer = new Uint8Array(rangeBytes);
+      let offset = 0;
+      while (offset < rangeBytes) {
+        throwIfCancelled(options.signal);
+        const { bytesRead } = await handle.read(buffer, {
+          offset,
+          length: rangeBytes - offset,
+          position: start + offset,
+        });
+        if (bytesRead <= 0) {
+          throw new LibrarySourceError(
+            "io",
+            "The requested library range could not be fully read",
+          );
+        }
+        offset += bytesRead;
+      }
+      throwIfCancelled(options.signal);
       return buffer.buffer;
     } catch (error) {
       if (isCancellationError(error) || error instanceof LibrarySourceError) throw error;
@@ -281,7 +327,9 @@ type InventoryEntryInfo =
   | { kind: "symbolic-link" }
   | { kind: "directory" }
   | { kind: "file"; info: Stats }
-  | { kind: "unsupported" };
+  | { kind: "unsupported" }
+  | { kind: "missing" }
+  | { kind: "permission-denied" };
 
 async function inspectInventoryEntry(
   absoluteEntry: string,
@@ -298,8 +346,25 @@ async function inspectInventoryEntry(
     if (info.isFile()) return { kind: "file", info };
     return { kind: "unsupported" };
   } catch (error) {
+    const code = fsErrorCode(error);
+    if (code === "ENOENT") return { kind: "missing" };
+    if (code === "EACCES" || code === "EPERM") return { kind: "permission-denied" };
     throw mapFsError(error, "Unable to inspect a selected library entry");
   }
+}
+
+function fsErrorCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | undefined)?.code;
+}
+
+function isPermissionError(error: unknown): boolean {
+  const code = fsErrorCode(error);
+  return code === "EACCES" || code === "EPERM";
+}
+
+function isSkippableEntryError(error: unknown): boolean {
+  const code = fsErrorCode(error);
+  return code === "ENOENT" || code === "EACCES" || code === "EPERM";
 }
 
 async function canonicalizeRoot(selectedRoot: string): Promise<string> {

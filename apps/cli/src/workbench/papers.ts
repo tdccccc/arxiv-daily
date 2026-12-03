@@ -15,7 +15,7 @@ export interface WorkbenchPaper {
   generation?: { scope: "daily" | "paper"; metrics: GenerationMetrics | null; sourcePath: string } | null;
   provenance: DashboardOccurrenceProvenance | null;
 }
-export type PaperScope = "all" | "inbox" | "to_read" | "read" | "starred";
+export type PaperScope = "all" | "inbox" | "to_read" | "read" | "saved" | "starred" | "ignored";
 export interface WorkbenchPaperList {
   papers: WorkbenchPaper[]; total: number; offset: number; limit: number; nextOffset: number | null;
   counts: Record<PaperScope, number>; libraryCount: number; topics: string[]; day: WorkbenchCalendarDay | null;
@@ -32,21 +32,63 @@ export class WorkbenchPapers {
     const scope = params.get("scope") || "all", sort = params.get("sort") || (params.get("q") ? "relevance" : "published");
     const direction = params.get("direction") || (sort === "title" || sort === "priority" ? "asc" : "desc");
     const offset = Number(params.get("offset") ?? 0), limit = Number(params.get("limit") ?? 20), date = params.get("date") || "";
-    if (!["all", "inbox", "to_read", "read", "starred"].includes(scope) || !["published", "title", "priority", "relevance"].includes(sort) || !["asc", "desc"].includes(direction) || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 || (date && !validDate(date))) throw new WorkbenchError(400, "论文列表参数无效。");
+    if (!["all", "inbox", "to_read", "read", "saved", "starred", "ignored"].includes(scope) || !["published", "title", "priority", "relevance"].includes(sort) || !["asc", "desc"].includes(direction) || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 || (date && !validDate(date))) throw new WorkbenchError(400, "论文列表参数无效。");
     const [{ inbox }, catalog] = await Promise.all([this.store.inspect(), this.documents.list()]);
     const entries = Object.values(inbox.papers);
     const visible = entries.filter(entry => entry.status !== "ignored");
     const dailyDate = (report: string) => catalog.find(item => item.kind === "daily" && item.path === report)?.date || reportDate(report);
     const dated = date ? entries.filter(entry => entry.dailyReports.some(report => this.reportInScope(report) && dailyDate(report) === date)) : entries;
-    const result = queryDashboard(dated, { tab: "all", search: params.get("q") || "", topics: params.get("topic") ? [params.get("topic")!] : [], sort: { key: sort as DashboardSortKey, direction: direction as "asc" | "desc" } }, { searchIndex: new PaperSearchIndex(dated), topics: this.config.settings.arxiv.topics });
-    const counts = { all: result.rows.length, inbox: 0, to_read: 0, read: 0, starred: 0 };
+    const search = params.get("q") || "";
+    const topicFilter = params.get("topic") ? [params.get("topic")!] : [];
+    const sortSpec = { key: sort as DashboardSortKey, direction: direction as "asc" | "desc" };
+    const result = queryDashboard(dated, { tab: "all", search, topics: topicFilter, sort: sortSpec }, { searchIndex: new PaperSearchIndex(dated), topics: this.config.settings.arxiv.topics });
+    const ignoredOnly = dated.filter(entry => entry.status === "ignored");
+    const ignoredRows = ignoredOnly.length === 0
+      ? []
+      : queryDashboard(
+          ignoredOnly.map(entry => ({ ...entry, status: "inbox" })),
+          { tab: "all", search, topics: topicFilter, sort: sortSpec },
+          { searchIndex: new PaperSearchIndex(ignoredOnly), topics: this.config.settings.arxiv.topics },
+        ).rows.map(row => ({ ...row, entry: inbox.papers[row.entry.paperKey] ?? { ...row.entry, status: "ignored" } }));
+    const counts: Record<PaperScope, number> = { all: result.rows.length, inbox: 0, to_read: 0, read: 0, saved: 0, starred: 0, ignored: ignoredRows.length };
     for (const { entry } of result.rows) {
-      if (entry.status === "inbox" || entry.status === "to_read" || entry.status === "read") counts[entry.status]++;
+      if (entry.status === "inbox") counts.inbox++;
+      else if (entry.status === "to_read" || entry.status === "reading") counts.to_read++;
+      else if (entry.status === "read") counts.read++;
+      else if (entry.status === "saved") counts.saved++;
       if (entry.priority === "high") counts.starred++;
     }
-    const rows = result.rows.filter(({ entry }) => scope === "all" || (scope === "starred" ? entry.priority === "high" : entry.status === scope));
+    const rows = scope === "ignored"
+      ? ignoredRows
+      : result.rows.filter(({ entry }) =>
+          scope === "all"
+          || (scope === "starred"
+            ? entry.priority === "high"
+            : scope === "to_read"
+            ? entry.status === "to_read" || entry.status === "reading"
+            : entry.status === scope),
+        );
     const day = date ? (await inspectCalendar(this.config, { list: async () => catalog }, date.slice(0, 7), now, run)).cells.find(day => day?.date === date) ?? null : null;
     return { papers: rows.slice(offset, offset + limit).map(({ entry }) => this.project(entry, catalog, date)), total: rows.length, offset, limit, nextOffset: offset + limit < rows.length ? offset + limit : null, counts, libraryCount: visible.length, topics: [...new Set(visible.flatMap(entry => [entry.primaryTopic, ...entry.topics]).filter(Boolean))].sort(), day };
+  }
+
+  async findForDocument(documentPath: string, arxivId = ""): Promise<WorkbenchPaper | null> {
+    try {
+      const [{ inbox }, catalog] = await Promise.all([this.store.inspect(), this.documents.list()]);
+      const entries = Object.values(inbox.papers);
+      let entry = entries.find(item => item.paperPath === documentPath);
+      if (!entry && arxivId) {
+        const normalizedId = modernArxivResources(arxivId)?.id ?? arxivId.trim();
+        if (normalizedId) {
+          const key = `arxiv:${normalizedId}`;
+          entry = (Object.hasOwn(inbox.papers, key) ? inbox.papers[key] : undefined)
+            ?? entries.find(item => item.arxivId === normalizedId);
+        }
+      }
+      return entry ? this.project(entry, catalog) : null;
+    } catch {
+      return null;
+    }
   }
 
   async paper(key: string): Promise<WorkbenchPaper> {
@@ -72,7 +114,7 @@ export class WorkbenchPapers {
   async mark(body: Record<string, unknown>, beforeWrite?: () => Promise<void>): Promise<WorkbenchPaper> {
     const { key, action, value, expected } = body;
     const statuses = ["inbox", "to_read", "reading", "read", "saved", "ignored"];
-    if (typeof key !== "string" || !key || typeof expected !== "string" || (action === "status" ? typeof value !== "string" || !["inbox", "to_read", "read"].includes(String(value)) || !statuses.includes(String(expected)) : action === "star" ? typeof value !== "boolean" || !["low", "normal", "high"].includes(String(expected)) : true)) throw new WorkbenchError(400, "论文标记参数无效。");
+    if (typeof key !== "string" || !key || typeof expected !== "string" || (action === "status" ? typeof value !== "string" || !["inbox", "to_read", "read", "ignored"].includes(String(value)) || !statuses.includes(String(expected)) : action === "star" ? typeof value !== "boolean" || !["low", "normal", "high"].includes(String(expected)) : true)) throw new WorkbenchError(400, "论文标记参数无效。");
     await beforeWrite?.();
     await this.store.mutate(inbox => {
       const entry = Object.hasOwn(inbox.papers, key) ? inbox.papers[key] : undefined;

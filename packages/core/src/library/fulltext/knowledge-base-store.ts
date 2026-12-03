@@ -31,6 +31,7 @@
 import type { StorageAdapter, StorageEntry } from "../../core/adapters";
 import type { OutputSettings } from "../../settings/types";
 import { sha256Hex } from "../../utils/digest";
+import type { EvidenceDerivation } from "./evidence-chunk";
 import {
   FULLTEXT_KNOWLEDGE_BASE_SCHEMA_VERSION,
   createFullTextKnowledgeBasePaperPath,
@@ -43,6 +44,7 @@ import {
   type FullTextKnowledgeBaseStore,
   type FullTextKnowledgeBaseStorePathsOptions,
   type FullTextPaperDocument,
+  type FullTextPaperKnowledgeRecord,
 } from "./knowledge-base";
 
 export type FullTextKnowledgeBaseStoreErrorCode =
@@ -155,7 +157,7 @@ export class FullTextKnowledgeBaseFileStore implements FullTextKnowledgeBaseStor
             throw error("invalid", "cannot mix embedding models or dimensions in one index");
           }
           if (record.status !== "ready") continue;
-          const staged = await readDocument(this.storage, this.modelPaperPath(record.paperKey, candidate), decodeFullTextPaperDocument);
+          const staged = await this.readPaperForRecord(record.paperKey, record, candidate, true);
           if (staged.kind !== "valid" || staged.document.modelId !== candidate.modelId
             || staged.document.dimension !== candidate.dimension) {
             throw error("invalid", "new-model paper files must be staged before switching the index");
@@ -171,30 +173,70 @@ export class FullTextKnowledgeBaseFileStore implements FullTextKnowledgeBaseStor
         throw error("invalid", "cannot persist invalid full-text knowledge base manifest");
       }
       await saveManifestDocument(this.storage, this.paths.manifest, candidate, loaded?.raw ?? null);
+      if (!changesModel) {
+        await this.cleanupCommittedPaperVersions(current, candidate);
+      }
       return clone(candidate);
     });
   }
 
   async loadPaper(paperKey: string, selectedManifest?: FullTextKnowledgeBaseManifest): Promise<FullTextPaperDocument | null> {
     const manifest = selectedManifest ?? await this.loadManifest();
-    const path = manifest.paperStorage === "model-scoped"
-      ? this.modelPaperPath(paperKey, manifest)
-      : createFullTextKnowledgeBasePaperPath(this.storage, this.paths, paperKey);
-    return enqueue(this.storage, path, async () => {
-      const read = await readDocument(this.storage, path, decodeFullTextPaperDocument);
+    const basePath = this.basePaperPath(paperKey, manifest);
+    const record = manifest.papers[paperKey];
+    const versionPath = record?.status === "ready" && record.textHash !== undefined
+      ? this.versionedPaperPath(paperKey, record, paperRecordVersionHash(record))
+      : null;
+    return enqueue(this.storage, basePath, async () => {
+      if (versionPath !== null) {
+        const versioned = await readDocument(this.storage, versionPath, decodeFullTextPaperDocument);
+        if (versioned.kind === "valid") return clonePaperDocument(versioned.document);
+        if (versioned.kind === "incompatible") {
+          throw error("incompatible",
+            `incompatible full-text paper schema version ${versioned.schemaVersion}: ${versionPath}`);
+        }
+        if (versioned.kind !== "missing") {
+          throw error("corrupt-or-unreadable",
+            `corrupt or unreadable full-text paper document (rebuild by re-indexing the paper): ${versionPath}`,
+            { cause: readCause(versioned) });
+        }
+      }
+      const read = await readDocument(this.storage, basePath, decodeFullTextPaperDocument);
       if (read.kind === "missing") return null;
       if (read.kind === "incompatible") {
         throw error("incompatible",
-          `incompatible full-text paper schema version ${read.schemaVersion}: ${path}`);
+          `incompatible full-text paper schema version ${read.schemaVersion}: ${basePath}`);
       }
       if (read.kind !== "valid") {
         // Paper files are derived data: the owner may re-index to rebuild them.
         throw error("corrupt-or-unreadable",
-          `corrupt or unreadable full-text paper document (rebuild by re-indexing the paper): ${path}`,
+          `corrupt or unreadable full-text paper document (rebuild by re-indexing the paper): ${basePath}`,
           { cause: readCause(read) });
       }
       return clonePaperDocument(read.document);
     });
+  }
+
+  async loadStagedPaper(
+    paperKey: string,
+    selectedManifest: FullTextKnowledgeBaseManifest,
+  ): Promise<FullTextPaperDocument | null> {
+    const basePath = this.basePaperPath(paperKey, selectedManifest);
+    const pointerPath = this.stagedPaperPointerPath(paperKey, selectedManifest);
+    const staged = await enqueue(this.storage, basePath, async (): Promise<FullTextPaperDocument | null | undefined> => {
+      const pointer = await readDocument(this.storage, pointerPath, decodeStagedPaperPointer);
+      if (pointer.kind !== "valid") return undefined;
+      const versionPath = this.versionedPaperPath(paperKey, selectedManifest, pointer.document.versionHash);
+      const read = await readDocument(this.storage, versionPath, decodeFullTextPaperDocument);
+      if (read.kind === "valid") return clonePaperDocument(read.document);
+      if (read.kind === "incompatible") {
+        throw error("incompatible",
+          `incompatible full-text paper schema version ${read.schemaVersion}: ${versionPath}`);
+      }
+      return undefined;
+    });
+    if (staged !== undefined) return staged;
+    return this.loadPaper(paperKey, selectedManifest);
   }
 
   async savePaper(document: FullTextPaperDocument): Promise<void> {
@@ -208,37 +250,85 @@ export class FullTextKnowledgeBaseFileStore implements FullTextKnowledgeBaseStor
     const stageModel = manifest.paperStorage === "model-scoped"
       || (Object.keys(manifest.papers).length > 0
         && (manifest.modelId !== document.modelId || manifest.dimension !== document.dimension));
-    const path = stageModel
+    const basePath = stageModel
       ? this.modelPaperPath(document.paperKey, document)
       : createFullTextKnowledgeBasePaperPath(this.storage, this.paths, document.paperKey);
-    return enqueue(this.storage, path, async () => {
+    const committed = manifest.papers[document.paperKey];
+    const updatesCommittedReadyPaper = committed !== undefined
+      && committed.status === "ready"
+      && committed.modelId === document.modelId
+      && committed.dimension === document.dimension;
+    return enqueue(this.storage, basePath, async () => {
       requireAtomic(this.storage);
-      const existing = await readDocument(this.storage, path, decodeFullTextPaperDocument);
-      if (existing.kind === "incompatible") {
+      const existingBase = await readDocument(this.storage, basePath, decodeFullTextPaperDocument);
+      if (existingBase.kind === "incompatible") {
         throw error("incompatible",
-          `refusing to overwrite incompatible full-text paper schema version ${existing.schemaVersion}: ${path}`);
+          `refusing to overwrite incompatible full-text paper schema version ${existingBase.schemaVersion}: ${basePath}`);
+      }
+      if (updatesCommittedReadyPaper) {
+        // Never overwrite the live paper file referenced by the committed
+        // manifest before replaceManifest() CAS commits (ADR 0013). Stage the
+        // updated document under an immutable binding-version path instead.
+        const versionHash = paperDocumentVersionHash(document);
+        const versionPath = this.versionedPaperPath(document.paperKey, document, versionHash);
+        const existingVersion = await readDocument(this.storage, versionPath, decodeFullTextPaperDocument);
+        if (existingVersion.kind === "incompatible") {
+          throw error("incompatible",
+            `refusing to overwrite incompatible full-text paper schema version ${existingVersion.schemaVersion}: ${versionPath}`);
+        }
+        const pointerPath = this.stagedPaperPointerPath(document.paperKey, document);
+        try {
+          await ensureDirDeep(this.storage, versionPath.slice(0, versionPath.lastIndexOf("/")));
+          await this.storage.writeTextAtomic!(versionPath, serialized);
+          await ensureDirDeep(this.storage, pointerPath.slice(0, pointerPath.lastIndexOf("/")));
+          await this.storage.writeTextAtomic!(pointerPath, `${JSON.stringify({ versionHash })}\n`);
+        } catch (caught) {
+          throw error("save-failed", `failed to save full-text paper document: ${versionPath}`, { cause: caught });
+        }
+        return;
       }
       try {
-        await ensureDirDeep(this.storage, path.slice(0, path.lastIndexOf("/")));
+        await ensureDirDeep(this.storage, basePath.slice(0, basePath.lastIndexOf("/")));
         // Derived, content-addressed data: idempotent rewrite, no backup needed.
-        await this.storage.writeTextAtomic!(path, serialized);
+        await this.storage.writeTextAtomic!(basePath, serialized);
       } catch (caught) {
-        throw error("save-failed", `failed to save full-text paper document: ${path}`, { cause: caught });
+        throw error("save-failed", `failed to save full-text paper document: ${basePath}`, { cause: caught });
       }
     });
   }
 
   async removePaper(paperKey: string): Promise<void> {
     const manifest = await this.loadManifest();
-    const path = manifest.paperStorage === "model-scoped"
-      ? this.modelPaperPath(paperKey, manifest)
-      : createFullTextKnowledgeBasePaperPath(this.storage, this.paths, paperKey);
-    return enqueue(this.storage, path, async () => {
-      if (!(await this.storage.exists(path))) return; // idempotent: missing paper is already gone
-      try {
-        await this.storage.remove(path);
-      } catch (caught) {
-        throw error("save-failed", `failed to remove full-text paper document: ${path}`, { cause: caught });
+    const basePath = this.basePaperPath(paperKey, manifest);
+    const record = manifest.papers[paperKey];
+    const pointerPath = manifest.modelId && manifest.dimension > 0
+      ? this.stagedPaperPointerPath(paperKey, manifest)
+      : null;
+    const versionDir = manifest.modelId && manifest.dimension > 0
+      ? this.versionedPaperDirectory(paperKey, manifest)
+      : null;
+    const recordVersionPath = record?.status === "ready" && record.textHash !== undefined
+      ? this.versionedPaperPath(paperKey, record, paperRecordVersionHash(record))
+      : null;
+    return enqueue(this.storage, basePath, async () => {
+      const filesToDelete = new Set<string>([basePath]);
+      if (pointerPath) filesToDelete.add(pointerPath);
+      if (recordVersionPath) filesToDelete.add(recordVersionPath);
+      if (versionDir && this.storage.list && await this.storage.exists(versionDir)) {
+        for (const entry of await this.storage.list(versionDir)) {
+          if (entry.type === "file") filesToDelete.add(entry.path);
+        }
+      }
+      for (const path of filesToDelete) {
+        if (!(await this.storage.exists(path))) continue;
+        try {
+          await this.storage.remove(path);
+        } catch (caught) {
+          throw error("save-failed", `failed to remove full-text paper document: ${path}`, { cause: caught });
+        }
+      }
+      if (versionDir) {
+        await this.storage.remove(versionDir).catch(() => undefined);
       }
     });
   }
@@ -261,9 +351,123 @@ export class FullTextKnowledgeBaseFileStore implements FullTextKnowledgeBaseStor
     });
   }
 
+  private basePaperPath(paperKey: string, manifest: FullTextKnowledgeBaseManifest): string {
+    return manifest.paperStorage === "model-scoped"
+      ? this.modelPaperPath(paperKey, manifest)
+      : createFullTextKnowledgeBasePaperPath(this.storage, this.paths, paperKey);
+  }
+
   private modelPaperPath(paperKey: string, model: { modelId: string; dimension: number }): string {
-    const namespace = sha256Hex(JSON.stringify([model.modelId, model.dimension]));
+    const namespace = modelNamespace(model);
     return this.storage.normalizePath(`${this.paths.papersDirectory}/models/${namespace}/${sha256Hex(paperKey)}.json`);
+  }
+
+  private versionedPaperDirectory(paperKey: string, model: { modelId: string; dimension: number }): string {
+    const namespace = modelNamespace(model);
+    return this.storage.normalizePath(`${this.paths.papersDirectory}/versions/${namespace}/${sha256Hex(paperKey)}`);
+  }
+
+  private versionedPaperPath(
+    paperKey: string,
+    model: { modelId: string; dimension: number },
+    versionHash: string,
+  ): string {
+    return this.storage.normalizePath(`${this.versionedPaperDirectory(paperKey, model)}/${versionHash}.json`);
+  }
+
+  private stagedPaperPointerPath(paperKey: string, model: { modelId: string; dimension: number }): string {
+    const namespace = modelNamespace(model);
+    return this.storage.normalizePath(`${this.paths.papersDirectory}/staged/${namespace}/${sha256Hex(paperKey)}.json`);
+  }
+
+  private async readPaperForRecord(
+    paperKey: string,
+    record: FullTextPaperKnowledgeRecord,
+    manifest: FullTextKnowledgeBaseManifest,
+    forceModelScoped = false,
+  ): Promise<ReadResult<FullTextPaperDocument>> {
+    if (record.status === "ready" && record.textHash !== undefined) {
+      const versionPath = this.versionedPaperPath(paperKey, record, paperRecordVersionHash(record));
+      const versioned = await readDocument(this.storage, versionPath, decodeFullTextPaperDocument);
+      if (versioned.kind !== "missing") return versioned;
+    }
+    const basePath = forceModelScoped
+      ? this.modelPaperPath(paperKey, manifest)
+      : this.basePaperPath(paperKey, manifest);
+    return readDocument(this.storage, basePath, decodeFullTextPaperDocument);
+  }
+
+  /**
+   * Best-effort cleanup after same-model manifest CAS succeeds: removes staged
+   * pointers and superseded version files no longer referenced by either the
+   * committed manifest or the rotated backup manifest.
+   */
+  private async cleanupCommittedPaperVersions(
+    previous: FullTextKnowledgeBaseManifest,
+    committed: FullTextKnowledgeBaseManifest,
+  ): Promise<void> {
+    if (!committed.modelId || committed.dimension <= 0) return;
+    const keys = new Set<string>([
+      ...Object.keys(previous.papers),
+      ...Object.keys(committed.papers),
+    ]);
+    for (const paperKey of keys) {
+      try {
+        const pointerPath = this.stagedPaperPointerPath(paperKey, committed);
+        if (await this.storage.exists(pointerPath)) {
+          await this.storage.remove(pointerPath).catch(() => undefined);
+        }
+        const committedRecord = committed.papers[paperKey];
+        if (!committedRecord || committedRecord.status !== "ready" || committedRecord.textHash === undefined) {
+          continue;
+        }
+        const committedHash = paperRecordVersionHash(committedRecord);
+        const keep = new Set<string>([committedHash]);
+        const previousRecord = previous.papers[paperKey];
+        let previousUsesVersioned = false;
+        if (
+          previousRecord?.status === "ready"
+          && previousRecord.textHash !== undefined
+          && previousRecord.modelId === committed.modelId
+          && previousRecord.dimension === committed.dimension
+        ) {
+          const previousHash = paperRecordVersionHash(previousRecord);
+          keep.add(previousHash);
+          previousUsesVersioned = await this.storage.exists(
+            this.versionedPaperPath(paperKey, committed, previousHash),
+          );
+        }
+        const committedVersionPath = this.versionedPaperPath(paperKey, committed, committedHash);
+        const committedUsesVersioned = await this.storage.exists(committedVersionPath);
+        if (this.storage.list) {
+          const versionDir = this.versionedPaperDirectory(paperKey, committed);
+          if (await this.storage.exists(versionDir)) {
+            for (const entry of await this.storage.list(versionDir)) {
+              if (entry.type !== "file") continue;
+              const name = entry.path.split("/").at(-1) ?? "";
+              const stem = name.endsWith(".json") ? name.slice(0, -5) : "";
+              if (!keep.has(stem)) {
+                await this.storage.remove(entry.path).catch(() => undefined);
+              }
+            }
+          }
+        }
+        // Only remove a superseded base file when neither the committed
+        // manifest nor the rotated backup manifest depends on it.
+        const previousNeedsBase = previousRecord?.status === "ready"
+          && previousRecord.modelId === committed.modelId
+          && previousRecord.dimension === committed.dimension
+          && !previousUsesVersioned;
+        if (committedUsesVersioned && !previousNeedsBase) {
+          const basePath = this.basePaperPath(paperKey, committed);
+          if (await this.storage.exists(basePath)) {
+            await this.storage.remove(basePath).catch(() => undefined);
+          }
+        }
+      } catch {
+        // Post-commit cleanup is best-effort and must never fail a committed CAS.
+      }
+    }
   }
 
   private loadDurableManifest(): Promise<{ document: FullTextKnowledgeBaseManifest; raw: string } | null> {
@@ -315,12 +519,18 @@ export class FullTextKnowledgeBaseFileStore implements FullTextKnowledgeBaseStor
       try {
         const manifest = await this.loadDurableManifest();
         if (manifest) {
-          for (const paperKey of Object.keys(manifest.document.papers)) {
-            const path = manifest.document.paperStorage === "model-scoped"
-              ? this.modelPaperPath(paperKey, manifest.document)
-              : createFullTextKnowledgeBasePaperPath(this.storage, this.paths, paperKey);
-            if (await this.storage.exists(path)) {
-              await this.removePaperFile(path);
+          for (const [paperKey, record] of Object.entries(manifest.document.papers)) {
+            const paths = [this.basePaperPath(paperKey, manifest.document)];
+            if (manifest.document.modelId && manifest.document.dimension > 0) {
+              paths.push(this.stagedPaperPointerPath(paperKey, manifest.document));
+            }
+            if (record.status === "ready" && record.textHash !== undefined) {
+              paths.push(this.versionedPaperPath(paperKey, record, paperRecordVersionHash(record)));
+            }
+            for (const path of paths) {
+              if (await this.storage.exists(path)) {
+                await this.removePaperFile(path);
+              }
             }
           }
         }
@@ -594,4 +804,93 @@ async function ensureDirDeep(storage: StorageAdapter, dir: string): Promise<void
     current = current ? `${current}/${part}` : part;
     if (!(await storage.exists(current))) await storage.mkdir(current);
   }
+}
+
+function modelNamespace(model: { modelId: string; dimension: number }): string {
+  return sha256Hex(JSON.stringify([model.modelId, model.dimension]));
+}
+
+interface PaperBindingHashInput {
+  paperKey: string;
+  modelId: string;
+  dimension: number;
+  textHash: string;
+  contentHash?: string;
+  title?: string;
+  abstract?: string;
+  titleVersion?: number;
+  filePaths: readonly string[];
+  observationFingerprints: readonly string[];
+  derivation?: EvidenceDerivation;
+  chunkCount: number;
+  updatedAt: string;
+}
+
+function paperBindingVersionHash(source: PaperBindingHashInput): string {
+  const derivation = source.derivation === undefined
+    ? null
+    : {
+      parser: { id: source.derivation.parser.id, version: source.derivation.parser.version },
+      chunkerVersion: source.derivation.chunkerVersion,
+      embeddingInputVersion: source.derivation.embeddingInputVersion,
+    };
+  return sha256Hex(JSON.stringify({
+    paperKey: source.paperKey,
+    modelId: source.modelId,
+    dimension: source.dimension,
+    textHash: source.textHash,
+    contentHash: source.contentHash ?? null,
+    title: source.title ?? null,
+    abstract: source.abstract ?? null,
+    titleVersion: source.titleVersion ?? null,
+    filePaths: source.filePaths,
+    observationFingerprints: source.observationFingerprints,
+    derivation,
+    chunkCount: source.chunkCount,
+    updatedAt: source.updatedAt,
+  }));
+}
+
+function paperDocumentVersionHash(document: FullTextPaperDocument): string {
+  return paperBindingVersionHash({
+    paperKey: document.paperKey,
+    modelId: document.modelId,
+    dimension: document.dimension,
+    textHash: document.textHash,
+    contentHash: document.contentHash,
+    title: document.title,
+    abstract: document.abstract,
+    titleVersion: document.titleVersion,
+    filePaths: document.filePaths,
+    observationFingerprints: document.observationFingerprints,
+    derivation: document.derivation,
+    chunkCount: document.chunks.length,
+    updatedAt: document.updatedAt,
+  });
+}
+
+function paperRecordVersionHash(record: FullTextPaperKnowledgeRecord): string {
+  return paperBindingVersionHash({
+    paperKey: record.paperKey,
+    modelId: record.modelId,
+    dimension: record.dimension,
+    textHash: record.textHash ?? "",
+    contentHash: record.contentHash,
+    title: record.title,
+    abstract: record.abstract,
+    titleVersion: record.titleVersion,
+    filePaths: record.filePaths,
+    observationFingerprints: record.observationFingerprints,
+    derivation: record.derivation,
+    chunkCount: record.chunkCount,
+    updatedAt: record.updatedAt,
+  });
+}
+
+function decodeStagedPaperPointer(value: unknown): { versionHash: string } | null {
+  if (!isPlainObject(value)) return null;
+  if (typeof value.versionHash !== "string" || !/^[a-f0-9]{64}$/.test(value.versionHash)) {
+    return null;
+  }
+  return { versionHash: value.versionHash };
 }

@@ -5,6 +5,7 @@ import {
   createLibraryConnection,
   libraryAuthorizationDisclosure,
   libraryConnectionStatus,
+  libraryRowPresentation,
 } from "../src/library/library-connection";
 
 describe("library connection endpoint disclosure", () => {
@@ -69,5 +70,18 @@ describe("library processing depth authorization", () => {
       processingDepth: authorized.processingDepth === "full-text" ? "metadata-and-abstracts" as const : "full-text" as const,
     };
     expect(libraryConnectionStatus(tampered, scope).kind).toBe("authorization-invalidated");
+  });
+
+  it("keeps the primary action visible when remote consent is invalidated on an already-indexed library", () => {
+    const row = libraryRowPresentation({
+      status: { kind: "authorization-invalidated", rootLabel: "papers" },
+      embeddingMode: "remote",
+      lastRun: { updatedAt: "2026-10-02T00:00:00.000Z", papers: 42 },
+    });
+
+    expect(row.remoteConsentPending).toBe(true);
+    expect(row.primary).toEqual({ label: "Retry preparation", disabled: false });
+    expect(row.revoke).toBeUndefined();
+    expect(row.description).toContain("embedding endpoint changed");
   });
 });

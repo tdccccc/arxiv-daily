@@ -180,7 +180,7 @@ function fallbackKey(index: number): string {
  */
 function makeFallbackKnowledgeBase(
   entries: ReadonlyArray<readonly [paperIndex: number, vector: Float32Array]>,
-  options: { untitledPaperIndex?: number } = {},
+  options: { untitledPaperIndex?: number; abstractlessPaperIndex?: number } = {},
 ): MemoryKnowledgeBase {
   const documents = new Map<string, FullTextPaperDocument>();
   const manifestPapers: Record<string, FullTextKnowledgeBaseManifest["papers"][string]> = {};
@@ -190,6 +190,7 @@ function makeFallbackKnowledgeBase(
     const filePaths = [`kb/local-${index}.pdf`];
     const observationFingerprints = [`sha256:${String(index + 100).padStart(64, "0")}`];
     const titled = options.untitledPaperIndex !== index;
+    const hasAbstract = titled && options.abstractlessPaperIndex !== index;
     const title = `Local Paper ${index}`;
     const abstract = `Local abstract ${index}`;
     documents.set(key, {
@@ -199,7 +200,8 @@ function makeFallbackKnowledgeBase(
       dimension: DIMENSION,
       textHash,
       contentHash: textHash,
-      ...(titled ? { title, abstract } : {}),
+      ...(titled ? { title } : {}),
+      ...(hasAbstract ? { abstract } : {}),
       filePaths,
       observationFingerprints,
       chunks: [{ index: 0, page: 1, text: `chunk ${index}` }],
@@ -213,7 +215,8 @@ function makeFallbackKnowledgeBase(
       dimension: DIMENSION,
       textHash,
       contentHash: textHash,
-      ...(titled ? { title, abstract } : {}),
+      ...(titled ? { title } : {}),
+      ...(hasAbstract ? { abstract } : {}),
       filePaths,
       observationFingerprints,
       chunkCount: 1,
@@ -675,12 +678,75 @@ describe("proposeClusteredPersonalLibraryDirections", () => {
     expect(llm.calls[0]!.messages[1]!.content).not.toContain("kb/local-");
   });
 
-  it("rejects fallback-indexed files without a title before the organization call", async () => {
+  it("excludes titleless fallback-indexed files gracefully without failing the rest of the library", async () => {
+    const llm = new ScriptedLlm();
+    const proposal = await proposeClusteredPersonalLibraryDirections(proposeOptions(
+      makeFallbackKnowledgeBase(standardEntries(), { untitledPaperIndex: 3 }), llm, { catalog: catalog([]) },
+    ));
+    const untitledKey = fallbackKey(3);
+    expect(llm.calls).toHaveLength(1);
+    expect(proposal.catalogInputPapers.map(({ paperKey }) => paperKey)).not.toContain(untitledKey);
+    expect(proposal.catalogInputPapers).toHaveLength(6);
+    expect(proposal.topics.length).toBeGreaterThan(0);
+    expect(decodePersonalLibraryDirectionProposal(proposal)).toEqual(proposal);
+  });
+
+  it("excludes non-paper fallback-indexed files without a verified abstract from remote LLM calls", async () => {
+    const kb = makeFallbackKnowledgeBase(standardEntries(), { abstractlessPaperIndex: 3 });
+    const nonPaperKey = fallbackKey(3);
+    const llm = new ScriptedLlm();
+    const proposal = await proposeClusteredPersonalLibraryDirections(proposeOptions(
+      kb, llm, { catalog: catalog([]) },
+    ));
+    expect(llm.calls).toHaveLength(1);
+    expect(proposal.catalogInputPapers.map(({ paperKey }) => paperKey)).not.toContain(nonPaperKey);
+    expect(llm.calls[0]!.messages[1]!.content).not.toContain("Local Paper 3");
+    expect(proposal.catalogInputPapers).toHaveLength(6);
+  });
+
+  it("fails with no-evidence when every fallback-indexed file lacks a title", async () => {
     const llm = new ScriptedLlm();
     await expect(proposeClusteredPersonalLibraryDirections(proposeOptions(
-      makeFallbackKnowledgeBase(standardEntries(), { untitledPaperIndex: 3 }), llm, { catalog: catalog([]) },
-    ))).rejects.toThrow("neither catalog metadata nor an indexed title");
+      makeFallbackKnowledgeBase([[1, themeVector(THEME_A, 0.05, 1)]], { untitledPaperIndex: 1 }),
+      llm,
+      { catalog: catalog([]) },
+    ))).rejects.toMatchObject({ code: "no-evidence" });
     expect(llm.calls).toHaveLength(0);
+  });
+
+  it("proposes directions for a 2-paper and 3-paper equidistant starter library with default clustering options", async () => {
+    const twoRecords = [paper(1), paper(2)];
+    const twoVectors: Array<readonly [number, Float32Array]> = [
+      [1, new Float32Array([0.9, 0.435, 0, 0, 0, 0, 0, 0])],
+      [2, new Float32Array([0.9, 0, 0.435, 0, 0, 0, 0, 0])],
+    ];
+    const llm2 = new ScriptedLlm();
+    const proposal2 = await proposeClusteredPersonalLibraryDirections(proposeOptions(
+      makeKnowledgeBase(twoVectors),
+      llm2,
+      { catalog: catalog(twoRecords), clustering: undefined },
+    ));
+    expect(llm2.calls).toHaveLength(1);
+    expect(proposal2.topics).toHaveLength(1);
+    expect(proposal2.topics[0]!.directions[0]!.clusterMembers!.map(({ paperKey }) => paperKey))
+      .toEqual(twoRecords.map(({ paperKey }) => paperKey));
+
+    const threeRecords = [paper(1), paper(2), paper(3)];
+    const threeVectors: Array<readonly [number, Float32Array]> = [
+      [1, new Float32Array([0.85, 0.52, 0, 0, 0, 0, 0, 0])],
+      [2, new Float32Array([0.85, 0, 0.52, 0, 0, 0, 0, 0])],
+      [3, new Float32Array([0.85, 0, 0, 0.52, 0, 0, 0, 0])],
+    ];
+    const llm3 = new ScriptedLlm();
+    const proposal3 = await proposeClusteredPersonalLibraryDirections(proposeOptions(
+      makeKnowledgeBase(threeVectors),
+      llm3,
+      { catalog: catalog(threeRecords), clustering: undefined },
+    ));
+    expect(llm3.calls).toHaveLength(1);
+    expect(proposal3.topics).toHaveLength(1);
+    expect(proposal3.topics[0]!.directions[0]!.clusterMembers!.map(({ paperKey }) => paperKey))
+      .toEqual(threeRecords.map(({ paperKey }) => paperKey));
   });
 
   it("accepts one sufficiently evidenced group as one topic, including groups over twenty papers", async () => {

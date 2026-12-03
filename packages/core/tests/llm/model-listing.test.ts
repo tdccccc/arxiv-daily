@@ -154,6 +154,32 @@ describe("Model listing", () => {
     expect(sent.headers).not.toHaveProperty("Authorization");
   });
 
+  it("uses native Anthropic headers when listing models on api.anthropic.com even with stale provider", async () => {
+    const request = vi.fn(async () => ({
+      status: 200,
+      headers: {},
+      bodyText: JSON.stringify({ data: [{ id: "claude-opus-4-7" }] }),
+    }));
+    const client = new LlmClient(
+      {
+        apiKey: "sk-ant-legacy",
+        provider: "deepseek",
+        baseUrl: "https://api.anthropic.com/v1",
+        model: "claude-opus-4-7",
+        thinkingMode: false,
+        reasoningEffort: "high",
+      },
+      { warn: vi.fn() } as any,
+      { request },
+    );
+
+    await expect(client.fetchModels()).resolves.toEqual(["claude-opus-4-7"]);
+    const sent = request.mock.calls[0]![0] as { url: string; headers: Record<string, string> };
+    expect(sent.url).toBe("https://api.anthropic.com/v1/models");
+    expect(sent.headers).toMatchObject({ "x-api-key": "sk-ant-legacy", "anthropic-version": "2023-06-01" });
+    expect(sent.headers).not.toHaveProperty("Authorization");
+  });
+
   it("keeps Bearer auth for OpenAI-compatible model lists", async () => {
     const request = vi.fn(async () => ({
       status: 200,

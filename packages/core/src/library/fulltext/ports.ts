@@ -85,6 +85,12 @@ export interface EmbeddingModel {
    */
   readonly prefixPolicy: EmbeddingPrefixPolicy;
   /**
+   * True when `embed()` transmits texts to a remote endpoint outside the local
+   * device (ADR 0008). Used by indexing orchestration to enforce the ADR 0004 §7
+   * & ADR 0013 §0.5.0 boundary against sending unclassified PDF body prose.
+   */
+  readonly remote?: boolean;
+  /**
    * Embed texts in batch order. The caller applies the prefix policy before
    * calling (see `applyEmbeddingPrefix`); the host treats input as final.
    */
@@ -109,4 +115,10 @@ export type EmbeddingTextKind = "query" | "passage";
 
 export function applyEmbeddingPrefix(kind: EmbeddingTextKind, text: string): string {
   return kind === "query" ? `${E5_QUERY_PREFIX}${text}` : `${E5_PASSAGE_PREFIX}${text}`;
+}
+
+export function isRemoteEmbeddingModel(
+  embedding: Pick<EmbeddingModel, "modelId" | "remote">,
+): boolean {
+  return embedding.remote === true || embedding.modelId.startsWith("remote:");
 }

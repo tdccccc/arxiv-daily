@@ -1,11 +1,39 @@
 import { DEFAULT_SETTINGS, getBusinessSetting, normalizeSettingsEdits, type PluginSettings } from '@arxiv-daily/core';
 import type { CliRuntimeConfig } from '../config';
+import { canonicalLlmBaseUrl, inferLlmProviderFromBaseUrl } from './llm-provider';
 
 // Matches the permissive `!topic || typeof topic !== 'object'` guard this
 // replaced: truthy and `typeof === 'object'`, arrays included (same as the
 // condition it names, just given a type so property access stays checked).
 function isNonNullObject(value: unknown): value is Record<string, unknown> {
  return Boolean(value) && typeof value === 'object';
+}
+
+function isSameCleanLlmBaseUrl(value: unknown, existing: unknown): boolean {
+ if (typeof value !== 'string' || typeof existing !== 'string' || value.length > 20000) return false;
+ for (let index = 0; index < value.length; index += 1) {
+  const code = value.charCodeAt(index);
+  if (code <= 0x1f || code === 0x7f) return false;
+ }
+ const trimmed = value.trim();
+ if (trimmed) {
+  try {
+   const parsed = new URL(trimmed);
+   if (
+    !['http:', 'https:'].includes(parsed.protocol)
+    || !parsed.hostname
+    || parsed.username
+    || parsed.password
+    || parsed.search
+    || parsed.hash
+   ) {
+    return false;
+   }
+  } catch {
+   return false;
+  }
+ }
+ return canonicalLlmBaseUrl(value) === canonicalLlmBaseUrl(existing);
 }
 
 /** Only host wire names live here; defaults and editing rules come from core. */
@@ -30,6 +58,7 @@ export function patchWorkbenchBusinessSettings(document: Record<string,unknown>,
   if(secrets.has(key) && (value===undefined||value===''))return;
   const [group,field]=key.split('.') as [keyof PluginSettings,string];
   const target=candidate[group] as unknown as Record<string,unknown>;
+  if (key === 'llm.baseUrl' && isSameCleanLlmBaseUrl(value, target[field])) return;
   if(JSON.stringify(target[field])!==JSON.stringify(value))changed.push(key);
   // Older clients omit directions; they cannot replace an accepted direction list
   // merely by resubmitting the compatibility description shadow.
@@ -44,6 +73,12 @@ export function patchWorkbenchBusinessSettings(document: Record<string,unknown>,
   target[field]=value;
  }
  for(const [source,key] of Object.entries(flat))if(Object.hasOwn(input,source))assign(key,input[source]);
+ if(Object.hasOwn(input,'baseUrl') && typeof candidate.llm.baseUrl==='string') {
+  const inferred=inferLlmProviderFromBaseUrl(candidate.llm.baseUrl);
+  const providerExplicitlyChanged=Object.hasOwn(input,'provider') && input.provider!==before.llm.provider;
+  if(inferred) assign('llm.provider',inferred);
+  else if(!providerExplicitlyChanged && candidate.llm.baseUrl.trim() && canonicalLlmBaseUrl(candidate.llm.baseUrl)!==canonicalLlmBaseUrl(before.llm.baseUrl)) assign('llm.provider','custom');
+ }
  if(Object.hasOwn(input,'reasoningEffort')) {
   const value=input.reasoningEffort;
   if(typeof value!=='string'||!Object.hasOwn(getBusinessSetting('reasoningEffort',{reasoningEffort:before.llm.reasoningEffort}).options!,value))throw new Error('Invalid reasoning effort');

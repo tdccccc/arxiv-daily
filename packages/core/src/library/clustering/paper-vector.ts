@@ -99,9 +99,26 @@ export function identifyingTitleKey(title: string | undefined): string | null {
  * clusters out of nothing but a duplicate. What was merged is returned rather
  * than logged away, because a wrong merge has to be answerable.
  */
+export interface BuildClusteringInputOptions {
+  /**
+   * Exclude fallback (`file:`) papers whose manifest record has no extracted
+   * title. Full-library direction generation uses this so a single titleless
+   * non-arXiv PDF does not block clustering and organization for the rest of
+   * the library (matching `listUnaccountedLibraryPapers`).
+   */
+  excludeUntitledFallback?: boolean;
+  /**
+   * Exclude fallback (`file:`) papers whose manifest record has no verified
+   * abstract (for example a non-paper PDF indexed locally without an `Abstract`
+   * marker), enforcing ADR 0004 §7 before sending evidence to a remote LLM.
+   */
+  excludeAbstractlessFallback?: boolean;
+}
+
 export async function buildClusteringInput(
   store: FullTextKnowledgeBaseStore,
   limit: number = MAX_CLUSTERING_INPUT_PAPERS,
+  options: BuildClusteringInputOptions = {},
 ): Promise<ClusteringInputResult> {
   const manifest = await store.loadManifest();
   const papers: ClusteringInputPaper[] = [];
@@ -111,6 +128,12 @@ export async function buildClusteringInput(
     if (papers.length >= limit) break;
     const record = manifest.papers[paperKey];
     if (!record || record.status !== "ready") continue;
+    if (options.excludeUntitledFallback && paperKey.startsWith("file:") && !record.title?.trim()) {
+      continue;
+    }
+    if (options.excludeAbstractlessFallback && paperKey.startsWith("file:") && !record.abstract?.trim()) {
+      continue;
+    }
     const document = await store.loadPaper(paperKey);
     if (!document) continue;
     const chunks: Float32Array[] = [];

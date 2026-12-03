@@ -62,6 +62,22 @@ export interface AbstractExtraction {
   route: AbstractRoute;
 }
 
+export interface AbstractExtractionOptions {
+  /**
+   * Allow falling back to bounded page-1 leading prose when neither an
+   * `Abstract` nor a REVTeX `(Dated: …)` marker is present. Defaults to `true`
+   * for local-only indexing; callers transmitting content to remote endpoints
+   * must pass `false` so non-paper body prose is never sent under "titles and
+   * abstracts" consent (ADR 0004 §7, ADR 0013 §0.5.0).
+   */
+  allowLeadingTextFallback?: boolean;
+}
+
+/** True only when extraction matched an explicit paper abstract marker (`marker` or `dated`). */
+export function isVerifiedAbstractRoute(route: AbstractRoute): boolean {
+  return route === "marker" || route === "dated";
+}
+
 /** `Abstract`, `ABSTRACT`, or letter-spaced `A B S T R A C T`, at a line start. */
 const ABSTRACT_MARKER = /^[ \t]*(?:A[ \t]?B[ \t]?S[ \t]?T[ \t]?R[ \t]?A[ \t]?C[ \t]?T|Abstract)[ \t]*[.:—–-]?[ \t]*/m;
 
@@ -94,7 +110,10 @@ const HEADER_NOISE = /^(?:https?:\/\/|doi:|DOI:|©|c\s+\d{4}|arXiv:|\d{4}[A-Za-z
  * @returns the abstract and the route that found it; `none` when the leading
  *          pages carry no usable text
  */
-export function extractAbstractFromPages(pages: readonly string[]): AbstractExtraction {
+export function extractAbstractFromPages(
+  pages: readonly string[],
+  options?: AbstractExtractionOptions,
+): AbstractExtraction {
   const leading = pages.slice(0, MAX_LEADING_PAGES).map(normalizePage);
 
   for (const page of leading) {
@@ -105,6 +124,8 @@ export function extractAbstractFromPages(pages: readonly string[]): AbstractExtr
     const found = afterMarker(page, DATED_MARKER);
     if (found) return { abstract: found, route: "dated" };
   }
+
+  if (options?.allowLeadingTextFallback === false) return { route: "none" };
 
   // Only the fallback needs the text-layer guard: a marker hit already proves
   // the page carries real text, however short the page happens to be.

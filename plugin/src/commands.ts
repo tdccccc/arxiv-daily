@@ -11,6 +11,7 @@ import {
 import { normalizeArxivId } from "@arxiv-daily/core";
 import { runManualDate } from "./services/manual-run-gate";
 import {
+  type PaperIndexEntry,
   type PaperPriority,
   type PaperStatus,
 } from "@arxiv-daily/core";
@@ -254,13 +255,22 @@ export function registerCommands(plugin: ArxivDailyPlugin): void {
       id,
       async () => {
         const store = plugin.buildPaperIndex();
-        const state = stateForMark(mark);
-        let entry = await store.setStatus(id, state.status);
-        if (!entry) {
-          notice(`arXiv Daily: ${id} is not in papers.json`);
-          return;
+        const patch = patchForMark(mark);
+        let entry: PaperIndexEntry | null = null;
+        if (patch.status !== undefined) {
+          entry = await store.setStatus(id, patch.status);
+          if (!entry) {
+            notice(`arXiv Daily: ${id} is not in papers.json`);
+            return;
+          }
         }
-        entry = await store.setPriority(id, state.priority);
+        if (patch.priority !== undefined) {
+          entry = await store.setPriority(id, patch.priority);
+          if (!entry) {
+            notice(`arXiv Daily: ${id} is not in papers.json`);
+            return;
+          }
+        }
         if (!entry) {
           notice(`arXiv Daily: ${id} is not in papers.json`);
           return;
@@ -651,12 +661,19 @@ export function registerCommands(plugin: ArxivDailyPlugin): void {
   dashboardRibbonIcon.addClass("arxiv-daily-ribbon-dashboard");
 }
 
-type PaperMark = "inbox" | "watch" | "highlight" | "saved" | "ignored";
+export type PaperMark =
+  | "inbox"
+  | "watch"
+  | "read"
+  | "highlight"
+  | "saved"
+  | "ignored";
 type CommandNotice = (message: string, timeoutMs?: number) => void;
 
-const PAPER_MARKS: Array<{ value: PaperMark; label: string }> = [
+export const PAPER_MARKS: Array<{ value: PaperMark; label: string }> = [
   { value: "inbox", label: "Unmarked" },
   { value: "watch", label: "Watch" },
+  { value: "read", label: "Read" },
   { value: "highlight", label: "Highlight" },
   { value: "saved", label: "Saved" },
   { value: "ignored", label: "Ignored" },
@@ -670,15 +687,23 @@ function labelForMark(mark: PaperMark): string {
   return PAPER_MARKS.find((item) => item.value === mark)?.label ?? mark;
 }
 
-function stateForMark(mark: PaperMark): {
-  status: PaperStatus;
-  priority: PaperPriority;
-} {
-  if (mark === "watch") return { status: "to_read", priority: "normal" };
-  if (mark === "highlight") return { status: "to_read", priority: "high" };
-  if (mark === "saved") return { status: "saved", priority: "normal" };
-  if (mark === "ignored") return { status: "ignored", priority: "normal" };
-  return { status: "inbox", priority: "normal" };
+export interface PaperMarkPatch {
+  status?: PaperStatus;
+  priority?: PaperPriority;
+}
+
+/**
+ * Reading-status marks only touch `status` so existing star/priority is kept;
+ * Highlight only touches `priority` so existing reading status (read/saved/etc.)
+ * is preserved on shared `papers.json`.
+ */
+export function patchForMark(mark: PaperMark): PaperMarkPatch {
+  if (mark === "watch") return { status: "to_read" };
+  if (mark === "read") return { status: "read" };
+  if (mark === "highlight") return { priority: "high" };
+  if (mark === "saved") return { status: "saved" };
+  if (mark === "ignored") return { status: "ignored" };
+  return { status: "inbox" };
 }
 
 class ArxivIdModal extends ArxivDailyModal {

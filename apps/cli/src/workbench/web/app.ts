@@ -25,7 +25,7 @@ export interface WorkbenchClientOptions {
 }
 
 type ProductStatus = Awaited<ReturnType<typeof inspectProduct>>;
-type ReadingDocument = Awaited<ReturnType<WorkbenchDocuments["document"]>>;
+type ReadingDocument = Awaited<ReturnType<WorkbenchDocuments["document"]>> & { paper?: WorkbenchPaper | null };
 interface DocumentList { documents: DocumentEntry[]; total: number; nextOffset: number | null; counts: { daily: number; papers: number } }
 
 function searchIcon(): SVGElement {
@@ -173,7 +173,7 @@ function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOption
         ),
         h("section", { class: "calendar-panel", "aria-label": t("日报日历") }),
         h("label", { class: "search-box" }, searchIcon(), h("input", { type: "search", "aria-label": t("搜索标题、作者、arXiv ID 或日期"), placeholder: t("搜索标题、作者或关键词"), autocomplete: "off" })),
-        h("nav", { class: "paper-scopes", "aria-label": t("阅读筛选") }, ...Object.entries(scopes).map(([key, label]) => h("button", { class: "scope-button", "data-scope": key }, h("span", null, t(label)), h("span", { "data-count": key }, "—")))),
+        h("nav", { class: "paper-scopes", "aria-label": t("阅读筛选") }, ...Object.entries(scopes).map(([key, label]) => h("button", { class: "scope-button", "data-scope": key, hidden: key === "saved" }, h("span", null, t(label)), h("span", { "data-count": key }, "—")))),
         h("label", { class: "topic-filter" }, t("Topic"), h("select", { "data-filter": "topic", "aria-label": t("筛选主题") }, h("option", { value: "" }, t("全部主题")))),
         h("div", { class: "navigation-footer" },
           h("button", { class: "quiet-button", "data-action": "personal-library" }, t("个人文献库")),
@@ -290,6 +290,8 @@ function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOption
   function syncFilters(): void {
     find<HTMLInputElement>('input[type="search"]').value = query;
     for (const button of Array.from(root.querySelectorAll<HTMLElement>("[data-scope]"))) button.setAttribute("aria-pressed", String(button.dataset.scope === scope && !documentsMode));
+    const savedScope = root.querySelector<HTMLElement>('[data-scope="saved"]');
+    if (savedScope) savedScope.hidden = !((paperList?.counts.saved ?? 0) > 0) && scope !== "saved";
     find<HTMLSelectElement>('[data-filter="topic"]').value = topic;
     find<HTMLSelectElement>('[data-filter="topic"]').disabled = documentsMode;
   }
@@ -323,7 +325,10 @@ function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOption
         pagination(paperList.total, paperList.nextOffset),
       ),
     );
-    for (const [key, count] of Object.entries(paperList.counts)) find(`[data-count="${key}"]`).textContent = String(count);
+    for (const [key, count] of Object.entries(paperList.counts)) {
+      const counter = root.querySelector<HTMLElement>(`[data-count="${key}"]`);
+      if (counter) counter.textContent = String(count);
+    }
     find<HTMLSelectElement>('[data-filter="topic"]').replaceChildren(
       h("option", { value: "" }, t("全部主题")),
       ...[...new Set([...paperList.topics, ...(topic ? [topic] : [])])].map(value => h("option", { value }, value)),
@@ -435,7 +440,9 @@ function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOption
     try {
       const result = await request<ReadingDocument>(`api/document?path=${encodeURIComponent(path)}`);
       if (disposed || version !== documentVersion) return;
+      activePaper = result.paper ?? null;
       renderDocument(result);
+      syncMarkValues();
       if (syncCalendar && result.kind === "daily" && /^\d{4}-\d{2}-\d{2}$/.test(result.date)) void calendar.selectDate(result.date);
       if (hash) scrollToHash(hash); else reading.scrollTop = 0;
       readingReady = true;
@@ -523,6 +530,7 @@ function mountWorkbenchContent(root: HTMLElement, options: WorkbenchClientOption
           h("div", { class: "document-eyebrow" }, entry.date || t("已保存文档"), entry.arxivId ? h("span", null, ` · arXiv:${entry.arxivId}`) : null),
           h("h1", { class: "document-title" }, scientificInline(entry.title)),
           entry.authors ? h("p", { class: "document-authors" }, entry.authors) : null,
+          entry.paper ? marks(entry.paper, pendingMarks.has(entry.paper.key)) : null,
           h("div", { class: "document-links" },
             sourceLink(entry.originalUrl, t("arXiv 原文"), "original"),
             sourceLink(entry.pdfUrl, t("阅读 PDF"), "pdf"),

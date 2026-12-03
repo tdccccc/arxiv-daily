@@ -110,7 +110,7 @@ curl -s -X POST -H "Authorization: Bearer $CUTOVER_TOKEN" -H "Content-Type: appl
 ```
 
 - 每个 action 响应丢失或结果不明时，用上面的只读 GET 查询实际 phase；已完成的 action 不必重发（幂等收敛于 operationId）。
-- **确认点**：每步 status 中的 phase 依次为 `inventoried → observing → sealed → ready`；`seal` 前确认 observations 已达 2 次以上且每次间隔 ≥60 秒；任何一步出现 `blocked`/`identity-locked` 或 binding 不一致，停止并走第 8 节。
+- **确认点**：每步 status 中的 phase 依次为 `inventoried → observing → sealed → ready`；`seal` 前确认 observations 已达 2 次且每次间隔 ≥60 秒（达到 2 次后再次 `observe` 为幂等 no-op）；任何一步出现 `blocked`/`identity-locked` 或 binding 不一致，停止并走第 8 节。
 
 ## 6. Readiness 确认
 

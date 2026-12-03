@@ -109,6 +109,13 @@ export interface ClusteringOptions {
 
 const DEFAULT_MIN_CLUSTER_SIZE = 2;
 /**
+ * Maximum corpus size where mean-centering can collapse a single-theme starter
+ * library onto a regular simplex with all pairwise centered cosines < 0:
+ * - n = 2 distinct single-chunk papers always yield centered cosine = -1.0;
+ * - n = 3..4 equidistant papers yield centered cosines around -1 / (n - 1) < 0.
+ */
+const SMALL_CORPUS_CENTERING_FALLBACK_MAX_PAPERS = 4;
+/**
  * Treats the bottom 80% of pairs as coincidence and lets the rest be merge
  * evidence — average linkage still refuses most of them, because a group only
  * grows while the mean similarity across every pair between two groups holds
@@ -146,35 +153,65 @@ export function clusterPaperVectors(
   // Corpus-level centering is the one transform host incremental passes also
   // need; it is exported as the non-mutating `centerCorpusChunks` so both
   // paths share a single implementation and cannot drift.
-  let centered: ClusteringInputPaper[] = papers;
-  if (centerCorpus) centered = centerCorpusChunks(papers);
-
-  // Pairwise strongest chunk evidence (symmetric), as mergeable edges.
-  const n = centered.length;
-  const similarity = new Float64Array(n * n);
-  for (let i = 0; i < n; i += 1) {
-    similarity[i * n + i] = 1;
-    for (let j = i + 1; j < n; j += 1) {
-      const score = maxChunkCosine(centered[i]!.chunks, centered[j]!.chunks);
-      similarity[i * n + j] = score;
-      similarity[j * n + i] = score;
+  //
+  // On a 2-paper corpus, subtracting the corpus mean is mathematically
+  // degenerate (distinct single-chunk vectors become antipodal with cosine
+  // -1.0; identical vectors collapse to 0). On 3–4 roughly equidistant papers
+  // sharing one theme, centering projects them onto a simplex where every
+  // pairwise cosine is negative (~ -1/(n - 1)). In those small-corpus cases,
+  // score on the normalized uncentered chunk vectors instead, requiring
+  // strictly positive similarity when minSimilarity === 0 so orthogonal
+  // vectors still stay in the outlier pool.
+  const n = papers.length;
+  const computeSimilarityMatrix = (scoredPapers: readonly ClusteringInputPaper[]): {
+    similarity: Float64Array;
+    pairScores: number[];
+  } => {
+    const matrix = new Float64Array(n * n);
+    const scores: number[] = [];
+    for (let i = 0; i < n; i += 1) {
+      matrix[i * n + i] = 1;
+      for (let j = i + 1; j < n; j += 1) {
+        const score = maxChunkCosine(scoredPapers[i]!.chunks, scoredPapers[j]!.chunks);
+        matrix[i * n + j] = score;
+        matrix[j * n + i] = score;
+        scores.push(score);
+      }
     }
+    scores.sort((left, right) => left - right);
+    return { similarity: matrix, pairScores: scores };
+  };
+
+  let usedSmallCorpusUncenteredFallback = false;
+  let similarity: Float64Array;
+  let pairScores: number[];
+  if (centerCorpus && n === 2) {
+    ({ similarity, pairScores } = computeSimilarityMatrix(papers));
+    usedSmallCorpusUncenteredFallback = true;
+  } else if (centerCorpus) {
+    ({ similarity, pairScores } = computeSimilarityMatrix(centerCorpusChunks(papers)));
+    const maxCenteredScore = pairScores.length > 0 ? pairScores[pairScores.length - 1]! : -Infinity;
+    if (n <= SMALL_CORPUS_CENTERING_FALLBACK_MAX_PAPERS && maxCenteredScore < 0) {
+      ({ similarity, pairScores } = computeSimilarityMatrix(papers));
+      usedSmallCorpusUncenteredFallback = true;
+    }
+  } else {
+    ({ similarity, pairScores } = computeSimilarityMatrix(papers));
   }
+
   // The floor is a quantile of this corpus's own pairwise similarities, so a
   // saturated library and a sparse one both get a cut in the same place
   // relative to their own evidence.
-  const pairScores: number[] = [];
-  for (let i = 0; i < n; i += 1) {
-    for (let j = i + 1; j < n; j += 1) pairScores.push(similarity[i * n + j]!);
-  }
-  pairScores.sort((left, right) => left - right);
   const quantileFloor = pairScores.length === 0
     ? -Infinity
     : pairScores[Math.min(pairScores.length - 1, Math.floor(pairScores.length * similarityQuantile))]!;
   // `minSimilarity` is an absolute veto on top of the adaptive floor: a corpus
   // where even the top pairs are coincidental must not cluster just because
   // its own quantile says they are its best.
-  const stop = Math.max(quantileFloor, minSimilarity);
+  const effectiveMinSimilarity = usedSmallCorpusUncenteredFallback && minSimilarity === 0
+    ? Number.MIN_VALUE
+    : minSimilarity;
+  const stop = Math.max(quantileFloor, effectiveMinSimilarity);
 
   // Average-linkage agglomeration. `groupSimilarity` holds the mean similarity
   // between live groups and is updated by the Lance-Williams rule for average

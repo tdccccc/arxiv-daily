@@ -59,6 +59,17 @@ describe("the Library row while indexing", () => {
     expect(observe).toHaveBeenCalledTimes(3);
   });
 
+  it("keeps the primary button available when remote consent is invalidated after indexing", () => {
+    const row = libraryRowPresentation({
+      status: { kind: "authorization-invalidated", rootLabel: "papers" },
+      embeddingMode: "remote",
+      lastRun: { updatedAt: "2026-10-02T00:00:00.000Z", papers: 12 },
+    });
+    expect(row.remoteConsentPending).toBe(true);
+    expect(row.primary).toEqual({ label: "Retry preparation", disabled: false });
+    expect(buttons(row)).toEqual(["Change folder", "Retry preparation"]);
+  });
+
   it("offers retry only while no searchable index exists", () => {
     const initial = libraryRowPresentation({ status: CONNECTED, embeddingMode: "local" });
     expect(initial.primary?.label).toBe("Retry preparation");

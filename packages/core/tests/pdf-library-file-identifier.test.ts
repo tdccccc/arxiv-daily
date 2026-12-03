@@ -62,9 +62,16 @@ function fakeClock() {
   return { state, coordinator };
 }
 
-async function identify(bytes: Uint8Array, http: HttpClient): Promise<string | null> {
+async function identify(
+  bytes: Uint8Array,
+  http: HttpClient,
+  options: { allowExternalTitleSearch?: boolean } = { allowExternalTitleSearch: true },
+): Promise<string | null> {
   return await createPdfLibraryFileIdentifier({
-    source: sourceOf(bytes), http, requestCoordinator: fakeClock().coordinator,
+    source: sourceOf(bytes),
+    http,
+    requestCoordinator: fakeClock().coordinator,
+    ...options,
   }).identify(PATH, undefined, bytes.length);
 }
 
@@ -97,10 +104,29 @@ describe("createPdfLibraryFileIdentifier", () => {
       expect(await identify(bytes, http)).toBe("2403.19236");
     });
 
-    it("takes it over a declared Info dict /arXivID as well", async () => {
-      const { http } = httpAnswering(feed(entry("2403.19236v2", TITLE)));
+    it("trusts a declared Info dict /arXivID directly without sending the title to arXiv", async () => {
+      const { http, request } = httpAnswering(feed(entry("2403.19236v2", TITLE)));
       const bytes = pdfBytes({ info: titled(["/arXivID (https://arxiv.org/abs/2610.00001v1)"]) });
-      expect(await identify(bytes, http)).toBe("2403.19236");
+      expect(await identify(bytes, http, { allowExternalTitleSearch: true })).toBe("2610.00001");
+      expect(await identify(bytes, http, {})).toBe("2610.00001");
+      expect(request).not.toHaveBeenCalled();
+    });
+
+    it("does not transmit private non-arXiv PDF titles externally unless external title search is enabled", async () => {
+      const { http, request } = httpAnswering(feed(entry("2403.19236v2", TITLE)));
+      const privatePdf = pdfBytes({ info: [`/Title (${TITLE})`] });
+      expect(await identify(privatePdf, http, {})).toBeNull();
+      expect(await identify(privatePdf, http, { allowExternalTitleSearch: false })).toBeNull();
+      expect(request).not.toHaveBeenCalled();
+
+      const streamPdf = pdfBytes({ header: streamHeader("0912.0201"), info: titled() });
+      expect(await identify(streamPdf, http, { allowExternalTitleSearch: false })).toBe("0912.0201");
+      expect(request).not.toHaveBeenCalled();
+
+      const defaultIdentifier = createPdfLibraryFileIdentifier({ source: sourceOf(privatePdf), http });
+      const optInIdentifier = createPdfLibraryFileIdentifier({ source: sourceOf(privatePdf), http, allowExternalTitleSearch: true });
+      const optOutIdentifier = createPdfLibraryFileIdentifier({ source: sourceOf(privatePdf), http, allowExternalTitleSearch: false });
+      expect(new Set([defaultIdentifier.version, optInIdentifier.version, optOutIdentifier.version]).size).toBe(3);
     });
 
     it("keeps the id when the search finds nothing", async () => {
@@ -174,7 +200,10 @@ describe("createPdfLibraryFileIdentifier", () => {
         throw new Error("aborted");
       });
       const identifier = createPdfLibraryFileIdentifier({
-        source: sourceOf(pdfBytes({ info: titled() })), http: { request }, requestCoordinator: fakeClock().coordinator,
+        source: sourceOf(pdfBytes({ info: titled() })),
+        http: { request },
+        requestCoordinator: fakeClock().coordinator,
+        allowExternalTitleSearch: true,
       });
       await expect(identifier.identify(PATH, controller.signal)).rejects.toSatisfy(isCancellationError);
     });
@@ -183,7 +212,11 @@ describe("createPdfLibraryFileIdentifier", () => {
       const controller = new AbortController();
       controller.abort();
       const source = sourceOf(pdfBytes({ info: titled() }));
-      const identifier = createPdfLibraryFileIdentifier({ source, http: httpAnswering(feed()).http });
+      const identifier = createPdfLibraryFileIdentifier({
+        source,
+        http: httpAnswering(feed()).http,
+        allowExternalTitleSearch: true,
+      });
       await expect(identifier.identify(PATH, controller.signal)).rejects.toSatisfy(isCancellationError);
       expect(source.readBinary).not.toHaveBeenCalled();
     });
@@ -192,7 +225,12 @@ describe("createPdfLibraryFileIdentifier", () => {
       const { state, coordinator } = fakeClock();
       const request = vi.fn(async (): Promise<HttpResponse> => ({ status: 429, headers: {}, bodyText: "" }));
       const bytes = pdfBytes({ info: titled() });
-      const identifier = createPdfLibraryFileIdentifier({ source: sourceOf(bytes), http: { request }, requestCoordinator: coordinator });
+      const identifier = createPdfLibraryFileIdentifier({
+        source: sourceOf(bytes),
+        http: { request },
+        requestCoordinator: coordinator,
+        allowExternalTitleSearch: true,
+      });
 
       await expect(identifier.identify("a.pdf")).rejects.toMatchObject({ status: 429 });
       const deferred = await identifier.identify("b.pdf").catch((caught) => caught);
@@ -207,7 +245,12 @@ describe("createPdfLibraryFileIdentifier", () => {
     it("spaces the lookups of consecutive files", async () => {
       const { state, coordinator } = fakeClock();
       const { http, request } = httpAnswering(feed());
-      const identifier = createPdfLibraryFileIdentifier({ source: sourceOf(pdfBytes({ info: titled() })), http, requestCoordinator: coordinator });
+      const identifier = createPdfLibraryFileIdentifier({
+        source: sourceOf(pdfBytes({ info: titled() })),
+        http,
+        requestCoordinator: coordinator,
+        allowExternalTitleSearch: true,
+      });
       await identifier.identify("a.pdf");
       const afterFirst = state.monotonic;
       await identifier.identify("b.pdf");
@@ -218,7 +261,10 @@ describe("createPdfLibraryFileIdentifier", () => {
     it("pauses its lookups for the rest of the scan after repeated failures", async () => {
       const request = vi.fn(async () => { throw new Error("offline"); });
       const identifier = createPdfLibraryFileIdentifier({
-        source: sourceOf(pdfBytes({ info: titled() })), http: { request }, requestCoordinator: fakeClock().coordinator,
+        source: sourceOf(pdfBytes({ info: titled() })),
+        http: { request },
+        requestCoordinator: fakeClock().coordinator,
+        allowExternalTitleSearch: true,
       });
       for (const name of ["a", "b", "c", "d", "e"]) {
         await expect(identifier.identify(`${name}.pdf`)).rejects.toThrow();
@@ -235,7 +281,10 @@ describe("createPdfLibraryFileIdentifier", () => {
         .mockRejectedValueOnce(new Error("offline"))
         .mockResolvedValue({ status: 200, headers: {}, bodyText: feed(entry("2403.19236v2", TITLE)) });
       const identifier = createPdfLibraryFileIdentifier({
-        source: sourceOf(pdfBytes({ info: titled() })), http: { request }, requestCoordinator: fakeClock().coordinator,
+        source: sourceOf(pdfBytes({ info: titled() })),
+        http: { request },
+        requestCoordinator: fakeClock().coordinator,
+        allowExternalTitleSearch: true,
       });
       const outcomes: Array<string | null> = [];
       for (const name of ["a", "b", "c", "d", "e", "f"]) {

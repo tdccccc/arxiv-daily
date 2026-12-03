@@ -24,6 +24,7 @@ import {
   renderCategoryRow,
   renderEmailApiKeyRow,
   renderEmailModeRow,
+  renderEmailSenderRow,
   renderEmailToRow,
   renderEmbeddingBaseUrlRow,
   renderEmbeddingDimensionRow,
@@ -309,6 +310,18 @@ describe("declarative embedding dimension input", () => {
 });
 
 describe("wired getSettingDefinitions", () => {
+  it("applies the arxiv-daily-settings scope class to containerEl on the 1.13+ declarative path", () => {
+    const { tab } = makeTab();
+    expect(tab.containerEl.classList.contains("arxiv-daily-settings")).toBe(false);
+
+    tab.getSettingDefinitions();
+    expect(tab.containerEl.classList.contains("arxiv-daily-settings")).toBe(true);
+
+    tab.containerEl.className = "";
+    tab.getSettingDefinitions();
+    expect(tab.containerEl.classList.contains("arxiv-daily-settings")).toBe(true);
+  });
+
   it.each([
     ["embedding.mode", "remote"],
     ["embedding.baseUrl", "https://embedding.example/v1"],
@@ -1443,6 +1456,120 @@ describe("declarative LLM and category rows", () => {
     sendTest.dispatchEvent(pointerdown);
 
     expect(pointerdown.defaultPrevented).toBe(true);
+  });
+
+  it("flushes unsaved email.to, fromEmail, and fromName edits before self-mode Send test", async () => {
+    const { tab, plugin, settings } = makeTab();
+    settings.email.mode = "self";
+    settings.email.to = "old@example.com";
+    settings.email.fromEmail = "old-from@example.com";
+    settings.email.fromName = "Old Name";
+    settings.email.apiKey = "re_existing_key";
+
+    const emailToSetting = renderSetting();
+    const fromEmailSetting = renderSetting();
+    const fromNameSetting = renderSetting();
+    const apiKeySetting = renderSetting();
+    renderEmailToRow(tab, emailToSetting as never);
+    renderEmailSenderRow(tab, fromEmailSetting as never, "fromEmail");
+    renderEmailSenderRow(tab, fromNameSetting as never, "fromName");
+    renderEmailApiKeyRow(tab, apiKeySetting as never);
+
+    const toInput = emailToSetting.controlEl.querySelector("input") as HTMLInputElement;
+    const fromEmailInput = fromEmailSetting.controlEl.querySelector("input") as HTMLInputElement;
+    const fromNameInput = fromNameSetting.controlEl.querySelector("input") as HTMLInputElement;
+    const sendTest = Array.from(apiKeySetting.controlEl.querySelectorAll("button"))
+      .find((button) => button.textContent === "Send test") as HTMLButtonElement;
+
+    let observedAtSend: { to: string; fromEmail: string; fromName: string } | undefined;
+    plugin.sendTestEmail.mockImplementation(async () => {
+      observedAtSend = {
+        to: settings.email.to,
+        fromEmail: settings.email.fromEmail,
+        fromName: settings.email.fromName,
+      };
+      return "Sent";
+    });
+
+    // Simulate editing without blur/change (Send test preserves focus on pointerdown).
+    toInput.value = "  new@example.com  ";
+    toInput.dispatchEvent(new Event("input"));
+    fromEmailInput.value = "  sender@example.com  ";
+    fromEmailInput.dispatchEvent(new Event("input"));
+    fromNameInput.value = "  Research Digest  ";
+    fromNameInput.dispatchEvent(new Event("input"));
+
+    const pointerdown = new Event("pointerdown", { cancelable: true });
+    sendTest.dispatchEvent(pointerdown);
+    expect(pointerdown.defaultPrevented).toBe(true);
+    sendTest.click();
+
+    await vi.waitFor(() => expect(plugin.sendTestEmail).toHaveBeenCalledTimes(1));
+    expect(observedAtSend).toEqual({
+      to: "new@example.com",
+      fromEmail: "sender@example.com",
+      fromName: "  Research Digest  ",
+    });
+    expect(toInput.value).toBe("new@example.com");
+    expect(fromEmailInput.value).toBe("sender@example.com");
+    expect(fromNameInput.value).toBe("  Research Digest  ");
+  });
+
+  it("flushes unsaved email.to edits before hosted-mode Send test", async () => {
+    const { tab, plugin, settings } = makeTab();
+    settings.email.mode = "hosted";
+    settings.email.to = "old@example.com";
+    settings.email.hostedToken = "tok_verified";
+
+    const emailToSetting = renderSetting();
+    const tokenSetting = renderSetting();
+    renderEmailToRow(tab, emailToSetting as never);
+    renderHostedTokenRow(tab, tokenSetting as never);
+
+    const toInput = emailToSetting.controlEl.querySelector("input") as HTMLInputElement;
+    const sendTest = Array.from(tokenSetting.controlEl.querySelectorAll("button"))
+      .find((button) => button.textContent === "Send test") as HTMLButtonElement;
+
+    let observedTo: string | undefined;
+    plugin.sendTestEmail.mockImplementation(async () => {
+      observedTo = settings.email.to;
+      return "Sent";
+    });
+
+    toInput.value = "  hosted@example.com  ";
+    toInput.dispatchEvent(new Event("input"));
+    sendTest.click();
+
+    await vi.waitFor(() => expect(plugin.sendTestEmail).toHaveBeenCalledTimes(1));
+    expect(observedTo).toBe("hosted@example.com");
+    expect(toInput.value).toBe("hosted@example.com");
+  });
+
+  it("rolls back an unsaved email.to edit and skips Send test when persistence fails", async () => {
+    const { tab, plugin, settings, saveSettings } = makeTab();
+    settings.email.mode = "self";
+    settings.email.to = "old@example.com";
+    settings.email.apiKey = "re_existing_key";
+    saveSettings.mockRejectedValueOnce(new Error("disk full"));
+
+    const emailToSetting = renderSetting();
+    const apiKeySetting = renderSetting();
+    renderEmailToRow(tab, emailToSetting as never);
+    renderEmailApiKeyRow(tab, apiKeySetting as never);
+
+    const toInput = emailToSetting.controlEl.querySelector("input") as HTMLInputElement;
+    const sendTest = Array.from(apiKeySetting.controlEl.querySelectorAll("button"))
+      .find((button) => button.textContent === "Send test") as HTMLButtonElement;
+
+    toInput.value = "unsaved@example.com";
+    toInput.dispatchEvent(new Event("input"));
+    sendTest.click();
+
+    await vi.waitFor(() => {
+      expect(settings.email.to).toBe("old@example.com");
+      expect(toInput.value).toBe("old@example.com");
+    });
+    expect(plugin.sendTestEmail).not.toHaveBeenCalled();
   });
 
   it("restores the hidden Resend key when candidate persistence fails", async () => {

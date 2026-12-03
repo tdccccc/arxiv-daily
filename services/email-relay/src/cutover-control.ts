@@ -2030,7 +2030,11 @@ function actionAllowed(
   if (action === "provider-fence") {
     return control.phase !== "blocked" && phase === "inventoried";
   }
-  if (action === "observe") return phase === "observing" || phase === "sealed";
+  if (action === "observe") {
+    return phase === "observing" ||
+      (phase === "sealed" &&
+        (control.markerAudit?.observations.length ?? 0) < 2);
+  }
   if (action === "seal") {
     return phase === "sealed" &&
       (control.markerAudit?.observations.length ?? 0) >= 2;
@@ -2051,7 +2055,11 @@ function isMonotonicNoop(
   if (action === "provider-fence") {
     return phase === "observing" || phase === "sealed" || phase === "ready";
   }
-  if (action === "observe") return phase === "ready";
+  if (action === "observe") {
+    return phase === "ready" ||
+      (phase === "sealed" &&
+        (control.markerAudit?.observations.length ?? 0) >= 2);
+  }
   return action === "seal" && phase === "ready";
 }
 

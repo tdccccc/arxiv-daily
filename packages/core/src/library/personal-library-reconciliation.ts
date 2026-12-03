@@ -82,14 +82,32 @@ interface IdentifiedFile {
   contentIdentificationVersion?: number;
 }
 
+const DOI_PREFIX_RE = /(?:^|[^0-9A-Za-z])10\.\d{4,9}(?:$|[^0-9A-Za-z])/;
+const EXPLICIT_ARXIV_PREFIX_RE = /(?:^|[^0-9A-Za-z])arxiv[-_.\s:]*$/i;
+
 export function identifyModernArxivIdFromFilename(logicalPath: string): string | null {
   const filename = logicalPath.split("/").at(-1) ?? "";
   const stem = filename.replace(/\.[^.]+$/, "");
-  const matches = Array.from(stem.matchAll(/(?:^|[^0-9A-Za-z])(\d{4}\.\d{4,5}(?:v\d+)?)(?=$|[^0-9A-Za-z])/gi));
-  const canonicalIds = new Set(matches.flatMap((match) => {
-    const id = modernArxivResources(match[1] ?? "")?.id;
-    return id ? [id] : [];
-  }));
+  const hasDoiPrefix = DOI_PREFIX_RE.test(stem);
+  const matches = Array.from(
+    stem.matchAll(/(?:^|[^0-9A-Za-z])(\d{4}\.\d{4,5}(?:v\d+)?)(?=$|[^0-9A-Za-z])/gi),
+  );
+  const canonicalIds = new Set<string>();
+  for (const match of matches) {
+    const raw = match[1];
+    if (!raw || match.index === undefined) continue;
+    const tokenStart = match.index + match[0].length - raw.length;
+    const tokenEnd = tokenStart + raw.length;
+    const prefix = stem.slice(0, tokenStart);
+    const suffix = stem.slice(tokenEnd);
+    const hasExplicitArxivPrefix = EXPLICIT_ARXIV_PREFIX_RE.test(prefix);
+    if (!hasExplicitArxivPrefix) {
+      if (hasDoiPrefix || prefix.endsWith(".")) continue;
+    }
+    if (/^\.\d/.test(suffix)) continue;
+    const id = modernArxivResources(raw)?.id;
+    if (id) canonicalIds.add(id);
+  }
   return canonicalIds.size === 1 ? [...canonicalIds][0]! : null;
 }
 
